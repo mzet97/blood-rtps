@@ -1,0 +1,514 @@
+namespace blood_rtps
+
+/// Byte order of a submessage, from the EndiannessFlag of its header (RTPS 2.5 § 9.4.5.1):
+/// E=1 is little-endian, E=0 is big-endian.
+@derive(Copy, Eq, Show)
+pub enum Endianness {
+    BigEndian
+    LittleEndian
+}
+
+pub fn Endianness.of_flag(little: bool) -> Endianness {
+    if little { Endianness.LittleEndian } else { Endianness.BigEndian }
+}
+
+pub fn Endianness.is_little(e: Endianness) -> bool {
+    e == Endianness.LittleEndian
+}
+
+/// Entity kinds of Table 9.1: the last octet of an EntityId.
+pub const USER_UNKNOWN: u8 = 0x00
+pub const USER_WRITER_WITH_KEY: u8 = 0x02
+pub const USER_WRITER_NO_KEY: u8 = 0x03
+pub const USER_READER_NO_KEY: u8 = 0x04
+pub const USER_READER_WITH_KEY: u8 = 0x07
+pub const BUILTIN_UNKNOWN: u8 = 0xc0
+pub const BUILTIN_PARTICIPANT: u8 = 0xc1
+pub const BUILTIN_WRITER_WITH_KEY: u8 = 0xc2
+pub const BUILTIN_WRITER_NO_KEY: u8 = 0xc3
+pub const BUILTIN_READER_NO_KEY: u8 = 0xc4
+pub const BUILTIN_READER_WITH_KEY: u8 = 0xc7
+
+/// EntityId_t (§ 9.3.1.5, mapped in § 9.4.2.1): three key octets then the entity kind.
+@derive(Copy, Eq)
+pub struct EntityId {
+    pub key: [u8; 3]
+    pub kind: u8
+}
+
+/// Predefined EntityIds of Table 9.2.
+pub const ENTITYID_UNKNOWN: EntityId = EntityId { key: [0, 0, 0], kind: USER_UNKNOWN }
+pub const ENTITYID_PARTICIPANT: EntityId = EntityId { key: [0, 0, 1], kind: BUILTIN_PARTICIPANT }
+pub const ENTITYID_SEDP_BUILTIN_TOPIC_ANNOUNCEMENT_WRITER: EntityId = EntityId { key: [0, 0, 2], kind: BUILTIN_WRITER_WITH_KEY }
+pub const ENTITYID_SEDP_BUILTIN_TOPIC_ANNOUNCEMENT_READER: EntityId = EntityId { key: [0, 0, 2], kind: BUILTIN_READER_WITH_KEY }
+pub const ENTITYID_SEDP_BUILTIN_PUBLICATIONS_WRITER: EntityId = EntityId { key: [0, 0, 3], kind: BUILTIN_WRITER_WITH_KEY }
+pub const ENTITYID_SEDP_BUILTIN_PUBLICATIONS_READER: EntityId = EntityId { key: [0, 0, 3], kind: BUILTIN_READER_WITH_KEY }
+pub const ENTITYID_SEDP_BUILTIN_SUBSCRIPTIONS_WRITER: EntityId = EntityId { key: [0, 0, 4], kind: BUILTIN_WRITER_WITH_KEY }
+pub const ENTITYID_SEDP_BUILTIN_SUBSCRIPTIONS_READER: EntityId = EntityId { key: [0, 0, 4], kind: BUILTIN_READER_WITH_KEY }
+pub const ENTITYID_SPDP_BUILTIN_PARTICIPANT_WRITER: EntityId = EntityId { key: [0, 1, 0], kind: BUILTIN_WRITER_WITH_KEY }
+pub const ENTITYID_SPDP_BUILTIN_PARTICIPANT_READER: EntityId = EntityId { key: [0, 1, 0], kind: BUILTIN_READER_WITH_KEY }
+pub const ENTITYID_P2P_BUILTIN_PARTICIPANT_MESSAGE_WRITER: EntityId = EntityId { key: [0, 2, 0], kind: BUILTIN_WRITER_WITH_KEY }
+pub const ENTITYID_P2P_BUILTIN_PARTICIPANT_MESSAGE_READER: EntityId = EntityId { key: [0, 2, 0], kind: BUILTIN_READER_WITH_KEY }
+
+/// Builds an EntityId from a user entity index and kind (§ 9.3.1.5: the key octets are
+/// `0x00`, then the entity index as a 16-bit big-endian number).
+pub fn EntityId.user(index: u16, kind: u8) -> EntityId {
+    EntityId { key: [0, (index >> 8).to_u8(), index.to_u8()], kind }
+}
+
+/// An EntityId from its four wire octets.
+pub fn EntityId.of(bytes: [u8; 4]) -> EntityId {
+    EntityId { key: [bytes[0], bytes[1], bytes[2]], kind: bytes[3] }
+}
+
+/// The four wire octets of an EntityId, or None when `b` is shorter.
+pub fn EntityId.from_octets(b: [u8]) -> Option<EntityId> {
+    if b.len() < 4 {
+        return .None
+    }
+    .Some(EntityId { key: [b[0], b[1], b[2]], kind: b[3] })
+}
+
+pub fn EntityId.bytes(e: EntityId) -> [u8; 4] {
+    [e.key[0], e.key[1], e.key[2], e.kind]
+}
+
+/// The user entity index carried by the key octets, or None for a built-in EntityId.
+pub fn EntityId.user_index(e: EntityId) -> Option<u16> {
+    if e.is_builtin() || e.key[0] != 0 {
+        return .None
+    }
+    .Some(e.key[1].to_u16() * 256 + e.key[2].to_u16())
+}
+
+/// True for the built-in kinds 0xc0..0xff.
+pub fn EntityId.is_builtin(e: EntityId) -> bool {
+    (e.kind & 0xc0) == 0xc0
+}
+
+/// The name from Table 9.2, or the octets when the id is not predefined.
+pub fn EntityId.text(e: EntityId) -> str {
+    if e == ENTITYID_UNKNOWN { return "unknown" }
+    if e == ENTITYID_PARTICIPANT { return "participant" }
+    if e == ENTITYID_SEDP_BUILTIN_TOPIC_ANNOUNCEMENT_WRITER { return "sedp-topics-writer" }
+    if e == ENTITYID_SEDP_BUILTIN_TOPIC_ANNOUNCEMENT_READER { return "sedp-topics-reader" }
+    if e == ENTITYID_SEDP_BUILTIN_PUBLICATIONS_WRITER { return "sedp-publications-writer" }
+    if e == ENTITYID_SEDP_BUILTIN_PUBLICATIONS_READER { return "sedp-publications-reader" }
+    if e == ENTITYID_SEDP_BUILTIN_SUBSCRIPTIONS_WRITER { return "sedp-subscriptions-writer" }
+    if e == ENTITYID_SEDP_BUILTIN_SUBSCRIPTIONS_READER { return "sedp-subscriptions-reader" }
+    if e == ENTITYID_SPDP_BUILTIN_PARTICIPANT_WRITER { return "spdp-writer" }
+    if e == ENTITYID_SPDP_BUILTIN_PARTICIPANT_READER { return "spdp-reader" }
+    if e == ENTITYID_P2P_BUILTIN_PARTICIPANT_MESSAGE_WRITER { return "p2p-writer" }
+    if e == ENTITYID_P2P_BUILTIN_PARTICIPANT_MESSAGE_READER { return "p2p-reader" }
+    hex_text([e.key[0], e.key[1], e.key[2], e.kind])
+}
+
+/// Lowercase hex, two digits per octet, no separators.
+pub fn hex_text(bytes: [u8]) -> str {
+    let out = std.text.with_capacity(bytes.len() * 2)
+    for b in bytes {
+        push_hex_digit(mut out, b >> 4)
+        push_hex_digit(mut out, b & 0x0f)
+    }
+    out
+}
+
+fn hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + n - 10 }
+}
+
+fn push_hex_digit(mut out: str, n: u8) {
+    let d = hex_digit(n)
+    if d < 128 {
+        out.push_byte(d)
+    }
+}
+
+/// GuidPrefix_t: the 12 octets that, with an EntityId, form a GUID (§ 9.3.1.6).
+@derive(Copy, Eq)
+pub struct GuidPrefix {
+    pub bytes: [u8; 12]
+}
+
+pub const GUID_PREFIX_UNKNOWN: GuidPrefix = GuidPrefix { bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+
+pub fn GuidPrefix.from_octets(b: [u8]) -> Option<GuidPrefix> {
+    if b.len() < 12 {
+        return .None
+    }
+    .Some(GuidPrefix { bytes: [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11]] })
+}
+
+/// A prefix from its twelve octets.
+pub fn GuidPrefix.of(bytes: [u8; 12]) -> GuidPrefix {
+    GuidPrefix { bytes }
+}
+
+/// The prefix as 24 lowercase hex digits.
+pub fn GuidPrefix.text(p: GuidPrefix) -> str {
+    hex_text(p.bytes)
+}
+
+/// GUID_t: prefix plus EntityId (§ 9.4.2.3).
+@derive(Copy, Eq)
+pub struct Guid {
+    pub prefix: GuidPrefix
+    pub entity_id: EntityId
+}
+
+pub fn Guid.from_octets(b: [u8]) -> Option<Guid> {
+    if b.len() < 16 {
+        return .None
+    }
+    let prefix = GuidPrefix.from_octets(b[..12])
+    let entity_id = EntityId.from_octets(b[12..])
+    match (prefix, entity_id) {
+        (.Some(p), .Some(e)) => .Some(Guid { prefix: p, entity_id: e }),
+        _ => .None,
+    }
+}
+
+/// The GUID of the Participant that owns `g` (§ 8.2.4.4: same prefix, ENTITYID_PARTICIPANT).
+pub fn Guid.participant(g: Guid) -> Guid {
+    Guid { prefix: g.prefix, entity_id: ENTITYID_PARTICIPANT }
+}
+
+/// The GUID as the 16 octets of a PID_PARTICIPANT_GUID / PID_ENDPOINT_GUID value.
+pub fn Guid.bytes(g: Guid) -> [u8; 16] {
+    let p = g.prefix.bytes
+    let e = g.entity_id
+    [p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], e.key[0], e.key[1], e.key[2], e.kind]
+}
+
+pub fn Guid.text(g: Guid) -> str {
+    hex_text(g.bytes())
+}
+
+/// VendorId_t (§ 8.3.5.2): assigned by the OMG; {0, 0} until one is granted.
+@derive(Copy, Eq, Show)
+pub struct VendorId {
+    pub bytes: [u8; 2]
+}
+
+pub const VENDORID_UNKNOWN: VendorId = VendorId { bytes: [0, 0] }
+
+/// ProtocolVersion_t: major and minor octets of the RTPS header.
+@derive(Copy, Eq, Show)
+pub struct ProtocolVersion {
+    pub major: u8
+    pub minor: u8
+}
+
+/// The version this implementation announces. Major 2 is the only major version accepted.
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 2, minor: 3 }
+
+/// SequenceNumber_t (§ 9.4.2.4): a 64-bit number split into a signed high half and an
+/// unsigned low half. Valid numbers are strictly positive.
+@derive(Copy, Eq, Show)
+pub struct SequenceNumber {
+    pub high: i32
+    pub low: u32
+}
+
+/// {-1, 0}: the value the protocol reserves for "unknown".
+pub const SEQUENCE_NUMBER_UNKNOWN: SequenceNumber = SequenceNumber { high: -1, low: 0 }
+
+pub fn SequenceNumber.from_u64(n: u64) -> SequenceNumber {
+    SequenceNumber { high: (n >> 32).to_i32(), low: n.to_u32() }
+}
+
+/// The number as an unsigned 64-bit value; None unless it is strictly positive and not UNKNOWN.
+pub fn SequenceNumber.to_u64(sn: SequenceNumber) -> Option<u64> {
+    if !sn.is_valid() {
+        return .None
+    }
+    .Some(sn.high.to_u64() * 4294967296 + sn.low.to_u64())
+}
+
+/// Strictly positive: high half non-negative and not both halves zero.
+pub fn SequenceNumber.is_valid(sn: SequenceNumber) -> bool {
+    sn.high >= 0 && (sn.high != 0 || sn.low != 0)
+}
+
+pub fn SequenceNumber.is_unknown(sn: SequenceNumber) -> bool {
+    sn.high == -1 && sn.low == 0
+}
+
+pub fn SequenceNumber.text(sn: SequenceNumber) -> str {
+    match sn.to_u64() {
+        .Some(n) => "$n",
+        .None => "?",
+    }
+}
+
+/// SequenceNumberSet (§ 8.3.5.6): a base plus a bitmap in which the leftmost bit is the base.
+/// `words` holds the bitmap as 32-bit words, exactly (num_bits + 31) / 32 of them.
+pub struct SequenceNumberSet {
+    base: SequenceNumber
+    num_bits: u32
+    words: Vec<u32>
+}
+
+/// A set with no elements: base 1 and an empty bitmap.
+pub fn SequenceNumberSet.empty() -> SequenceNumberSet {
+    SequenceNumberSet { base: SequenceNumber.from_u64(1), num_bits: 0, words: [] }
+}
+
+/// An empty set whose bitmap starts at `base`, which must be a valid sequence number.
+pub fn SequenceNumberSet.from_base(base: SequenceNumber) -> Option<SequenceNumberSet> {
+    if !base.is_valid() {
+        return .None
+    }
+    .Some(SequenceNumberSet { base, num_bits: 0, words: [] })
+}
+
+pub fn SequenceNumberSet.base(s: SequenceNumberSet) -> SequenceNumber {
+    s.base
+}
+
+pub fn SequenceNumberSet.num_bits(s: SequenceNumberSet) -> u32 {
+    s.num_bits
+}
+
+/// The bitmap words as sent on the wire.
+pub fn SequenceNumberSet.words(s: SequenceNumberSet) -> [u32] {
+    s.words.view_of()
+}
+
+/// Largest bitmap this implementation grows a set to: the 256 numbers of a valid set (§ 9.4.2.5).
+pub const SEQUENCE_NUMBER_SET_MAX_BITS: u32 = 256
+
+/// Adds `sn` and returns true when the set changed. Returns false, leaving the set as it was,
+/// when `sn` is already a member, precedes the base, is not a valid number, or would grow the
+/// bitmap past SEQUENCE_NUMBER_SET_MAX_BITS.
+pub fn SequenceNumberSet.insert(mut s: SequenceNumberSet, sn: SequenceNumber) -> bool {
+    let n = match sn.to_u64() {
+        .Some(n) => n,
+        .None => return false,
+    }
+    let b = match s.base.to_u64() {
+        .Some(b) => b,
+        .None => return false,
+    }
+    if n < b {
+        return false
+    }
+    let index = n - b
+    if index >= SEQUENCE_NUMBER_SET_MAX_BITS.to_u64() {
+        return false
+    }
+    let w = index / 32
+    let mask = BIT31 >> (index % 32).to_u32()
+    if w < s.words.len() && (s.words[w] & mask) != 0 {
+        return false
+    }
+    let needed = (index + 1).to_u32()
+    if needed > s.num_bits {
+        s.num_bits = needed
+    }
+    while s.words.len() < (s.num_bits.to_u64() + 31) / 32 {
+        s.words.push(0)
+    }
+    let w = index / 32
+    let mask = BIT31 >> (index % 32).to_u32()
+    s.words[w] = s.words[w] | mask
+    true
+}
+
+pub fn SequenceNumberSet.contains(s: SequenceNumberSet, sn: SequenceNumber) -> bool {
+    let n = match sn.to_u64() {
+        .Some(n) => n,
+        .None => return false,
+    }
+    let b = match s.base.to_u64() {
+        .Some(b) => b,
+        .None => return false,
+    }
+    if n < b {
+        return false
+    }
+    let index = n - b
+    if index >= s.num_bits.to_u64() {
+        return false
+    }
+    let w = index / 32
+    if w >= s.words.len() {
+        return false
+    }
+    let mask = BIT31 >> (index % 32).to_u32()
+    (s.words[w] & mask) != 0
+}
+
+/// The leftmost bit of a bitmap word.
+const BIT31: u32 = 0x80000000
+
+pub fn SequenceNumberSet.is_empty(s: SequenceNumberSet) -> bool {
+    for w in s.words {
+        if w != 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// The members, in increasing order.
+pub fn SequenceNumberSet.items(s: SequenceNumberSet) -> Vec<SequenceNumber> {
+    let out: Vec<SequenceNumber> = Vec.new<SequenceNumber>()
+    let b = match s.base.to_u64() {
+        .Some(b) => b,
+        .None => return out,
+    }
+    for i in 0..s.num_bits.to_u64() {
+        if s.contains(SequenceNumber.from_u64(b + i)) {
+            out.push(SequenceNumber.from_u64(b + i))
+        }
+    }
+    out
+}
+
+/// The number of members.
+pub fn SequenceNumberSet.count(s: SequenceNumberSet) -> u64 {
+    let n: u64 = 0
+    for w in s.words {
+        n += popcount32(w)
+    }
+    n
+}
+
+fn popcount32(x: u32) -> u64 {
+    let v = x
+    let n: u64 = 0
+    while v != 0 {
+        v = v & (v - 1)
+        n += 1
+    }
+    n
+}
+
+/// Locator_t (§ 9.3.2.4, wire in § 9.4.2.8): kind, port and a 16-octet address. An IPv4
+/// address lives in the last four octets; the first twelve are zero.
+@derive(Copy, Eq)
+pub struct Locator {
+    pub kind: i32
+    pub port: u32
+    pub address: [u8; 16]
+}
+
+pub const LOCATOR_KIND_INVALID: i32 = -1
+pub const LOCATOR_KIND_RESERVED: i32 = 0
+pub const LOCATOR_KIND_UDPv4: i32 = 1
+pub const LOCATOR_KIND_UDPv6: i32 = 2
+
+/// Bytes of one Locator_t on the wire.
+pub const LOCATOR_BYTES: u64 = 24
+
+pub fn Locator.invalid() -> Locator {
+    Locator { kind: LOCATOR_KIND_INVALID, port: 0, address: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+}
+
+pub fn Locator.udp4(a: u8, b: u8, c: u8, d: u8, port: u32) -> Locator {
+    Locator { kind: LOCATOR_KIND_UDPv4, port, address: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, a, b, c, d] }
+}
+
+/// The locator's socket address when it is a UDP/IPv4 locator with a valid port.
+pub fn Locator.socket_addr(l: Locator) -> Option<std.sys.SocketAddr> {
+    if l.kind != LOCATOR_KIND_UDPv4 || l.port == 0 || l.port > 65535 {
+        return .None
+    }
+    let a = l.address
+    let ip = std.sys.Ipv4Addr.from_octets([a[12], a[13], a[14], a[15]])
+    .Some(std.sys.SocketAddr.v4(ip, l.port.to_u16()))
+}
+
+pub fn Locator.is_valid(l: Locator) -> bool {
+    l.kind != LOCATOR_KIND_INVALID
+}
+
+/// `udp/1.2.3.4:7411`, or the kind, port and address for anything else.
+pub fn Locator.text(l: Locator) -> str {
+    let a = l.address
+    if l.kind == LOCATOR_KIND_UDPv4 {
+        return "udp/${a[12]}.${a[13]}.${a[14]}.${a[15]}:${l.port}"
+    }
+    "kind ${l.kind} port ${l.port} address ${hex_text(l.address)}"
+}
+
+/// Time_t (§ 9.3.1.4): seconds and a fraction of a second in units of 2^-32.
+@derive(Copy, Eq, Show)
+pub struct Time {
+    pub seconds: i32
+    pub fraction: u32
+}
+
+pub const TIME_ZERO: Time = Time { seconds: 0, fraction: 0 }
+pub const TIME_INVALID: Time = Time { seconds: -1, fraction: 0xffffffff }
+pub const TIME_INFINITE: Time = Time { seconds: 2147483647, fraction: 0xffffffff }
+
+/// Splits a count of nanoseconds since the Unix epoch.
+pub fn Time.from_unix_nanos(ns: i64) -> Time {
+    let secs = ns / 1000000000
+    let rem = ns % 1000000000
+    if rem < 0 {
+        rem += 1000000000
+        secs -= 1
+    }
+    let fraction = rem * 4294967296 / 1000000000
+    Time { seconds: secs.to_i32(), fraction: fraction.to_u32() }
+}
+
+/// Nanoseconds since the Unix epoch.
+pub fn Time.to_unix_nanos(t: Time) -> i64 {
+    t.seconds.to_i64() * 1000000000 + (t.fraction.to_u64() * 1000000000 / 4294967296).to_i64()
+}
+
+/// Everything a decode or encode can reject. `at` is the offset in the datagram.
+@derive(Copy, Show)
+pub enum Error {
+    /// The datagram ends at `at` while `needed` more octets are required.
+    Truncated { at: u64, needed: u64 }
+    /// The first four octets are not "RTPS".
+    BadMagic { at: u64 }
+    /// Protocol major version other than 2 (§ 8.6: such messages are ignored).
+    UnsupportedVersion { at: u64, major: u8, minor: u8 }
+    /// octetsToNextHeader asks for more octets than the datagram holds after the header.
+    SubmessageOverrun { at: u64, needed: u64, available: u64 }
+    /// A known submessage whose body is shorter than its fixed fields.
+    SubmessageTooShort { at: u64, id: u8, needed: u64, available: u64 }
+    /// DATA with both D and K set, or with non-zero extraFlags.
+    IncompatibleFlags { at: u64, id: u8, flags: u8 }
+    /// DATA octetsToInlineQos is not 16.
+    BadInlineQosOffset { at: u64, value: u16 }
+    /// DATA writerSN is zero, negative or SEQUENCE_NUMBER_UNKNOWN.
+    InvalidSequenceNumber { at: u64 }
+    /// A parameter length that is not a multiple of four or runs past the end of the list.
+    InvalidParameterList { at: u64 }
+    /// A parameter with the must-understand bit (0x4000) that this version does not know.
+    MustUnderstandParameter { at: u64, id: u16 }
+    /// A SerializedPayload shorter than its four-octet encapsulation header.
+    InvalidPayload { at: u64, len: u64 }
+    /// A SequenceNumberSet bitmap that does not fit or does not match numBits.
+    InvalidBitmap { at: u64 }
+    /// A locator count that runs past the end of the list.
+    InvalidLocatorList { at: u64 }
+    /// Encoding: a parameter value longer than 65535 octets.
+    ParameterTooLarge { id: u16, len: u64 }
+    /// Encoding: a submessage longer than 65535 octets of content.
+    SubmessageTooLarge { id: u8, len: u64 }
+    /// Encoding: an empty submessage of a kind that may not have length zero.
+    EmptySubmessage { id: u8 }
+    /// A port number above 65535.
+    PortOutOfRange { port: u32 }
+}
+
+/// What a decode tolerated or rejected. A malformed datagram fails `decode` and is counted.
+@derive(Copy, Eq, Show)
+pub struct ParseStats {
+    pub malformed: u64
+    pub invalid_submessages: u64
+    pub unknown_submessages: u64
+    pub ignored_parameters: u64
+}
+
+pub fn ParseStats.new() -> ParseStats {
+    ParseStats { malformed: 0, invalid_submessages: 0, unknown_submessages: 0, ignored_parameters: 0 }
+}

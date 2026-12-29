@@ -1,0 +1,730 @@
+// Hand-built vectors follow DDSI-RTPS 2.5 § 9.4 (UDP PSM) and XTypes 1.3 § 7.4. None of the
+// `expected` arrays below is produced by the encoder under test.
+
+fn joined(a: [u8], b: [u8]) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(a.len() + b.len())
+    v.push_bytes(a)
+    v.push_bytes(b)
+    v
+}
+
+fn joined3(a: [u8], b: [u8], c: [u8]) -> Vec<u8> {
+    let v = joined(a, b)
+    v.push_bytes(c)
+    v
+}
+
+fn joined4(a: [u8], b: [u8], c: [u8], d: [u8]) -> Vec<u8> {
+    let v = joined3(a, b, c)
+    v.push_bytes(d)
+    v
+}
+
+/// The 64-byte datagram of the master prompt § 5.2: RTPS header (version 2.3, vendor 0x0000,
+/// prefix 01..0c) and one DATA submessage carrying the 20-byte CDR_LE sample of § 5.1.
+fn vector_52() -> [u8; 64] {
+    b"\x52\x54\x50\x53\x02\x03\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x15\x05\x28\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x01\x03\x00\x00\x00\x00\x01\x00\x00\x00\x00\x01\x00\x00\x07\x00\x00\x00\x46\x00\x00\x00\x04\x00\x00\x00abc\x00"
+}
+
+/// The 20-byte CDR_LE sample of § 5.1 as it travels inside the DATA payload.
+const CDR_LE_51: [u8; 20] = b"\x00\x01\x00\x00\x07\x00\x00\x00\x46\x00\x00\x00\x04\x00\x00\x00abc\x00"
+
+/// The 20-octet RTPS header of § 5.2.
+fn header_52() -> [u8; 20] {
+    b"\x52\x54\x50\x53\x02\x03\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c"
+}
+
+/// The DATA submessage of § 5.2: 44 octets, header included. Fixed fields are 20 octets:
+/// extraFlags 0, octetsToInlineQos 16, readerId UNKNOWN, writerId {00 00 01, 03}, writerSN 1.
+fn data_52() -> [u8; 44] {
+    b"\x15\x05\x28\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x01\x03\x00\x00\x00\x00\x01\x00\x00\x00\x00\x01\x00\x00\x07\x00\x00\x00\x46\x00\x00\x00\x04\x00\x00\x00abc\x00"
+}
+
+/// HEARTBEAT from writer {00 00 01, 03} to all readers: firstSN 1, lastSN 10, count 2,
+/// Final flag set. 32 octets, header included.
+fn heartbeat_le() -> [u8; 32] {
+    b"\x07\x03\x1c\x00\x00\x00\x00\x00\x00\x00\x01\x03\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x0a\x00\x00\x00\x02\x00\x00\x00"
+}
+
+fn decode(data: [u8], mut stats: blood_rtps.ParseStats) -> Result<blood_rtps.Message, blood_rtps.Error> {
+    try { blood_rtps.decode(data, mut stats)? }
+}
+
+/// DATA submessages that carry a payload: what a reader could deliver.
+fn delivered(m: blood_rtps.Message) -> u64 {
+    let n: u64 = 0
+    for sub in m.submessages {
+        match sub {
+            .Data { payload, .. } => match payload {
+                .Some(_) => n += 1,
+                .None => (),
+            },
+            _ => (),
+        }
+    }
+    n
+}
+
+fn sample_header() -> blood_rtps.MessageHeader {
+    blood_rtps.MessageHeader {
+        version: blood_rtps.PROTOCOL_VERSION,
+        vendor_id: blood_rtps.VENDORID_UNKNOWN,
+        guid_prefix: blood_rtps.GuidPrefix.of([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+    }
+}
+
+fn sample_message() -> blood_rtps.Message {
+    blood_rtps.Message.new(sample_header())
+}
+
+/// A DATA submessage with `cdr`, written by {00 00 01, 03} with `sn`. `cdr` is lent by the
+/// caller, who must keep it alive while the submessage is.
+fn sample_data(cdr: [u8], sn: u64) -> blood_rtps.Submessage {
+    blood_rtps.Submessage.Data {
+        reader_id: blood_rtps.ENTITYID_UNKNOWN,
+        writer_id: blood_rtps.EntityId { key: [0, 0, 1], kind: blood_rtps.USER_WRITER_NO_KEY },
+        writer_sn: blood_rtps.SequenceNumber.from_u64(sn),
+        inline_qos: [],
+        payload: blood_rtps.SerializedPayload.new(cdr),
+        payload_is_key: false,
+    }
+}
+
+fn sample_heartbeat() -> blood_rtps.Submessage {
+    blood_rtps.Submessage.Heartbeat {
+        reader_id: blood_rtps.ENTITYID_UNKNOWN,
+        writer_id: blood_rtps.EntityId { key: [0, 0, 1], kind: blood_rtps.USER_WRITER_NO_KEY },
+        first_sn: blood_rtps.SequenceNumber.from_u64(1),
+        last_sn: blood_rtps.SequenceNumber.from_u64(1),
+        count: 1,
+        is_final: false,
+        liveliness: false,
+    }
+}
+
+test "RTPS vector 5.2: 64 bytes decode field by field and re-encode byte for byte" {
+    let v = vector_52()
+    assert v.len() == 64
+    let stats = blood_rtps.ParseStats.new()
+    let msg = decode(v, mut stats)?
+    assert stats.malformed == 0 && stats.invalid_submessages == 0 && stats.unknown_submessages == 0
+    assert msg.header.version.major == 2 && msg.header.version.minor == 3
+    assert msg.header.vendor_id.bytes[0] == 0 && msg.header.vendor_id.bytes[1] == 0
+    let p = msg.header.guid_prefix.bytes
+    assert p[0] == 1 && p[1] == 2 && p[2] == 3 && p[3] == 4 && p[4] == 5 && p[5] == 6
+    assert p[6] == 7 && p[7] == 8 && p[8] == 9 && p[9] == 10 && p[10] == 11 && p[11] == 12
+    assert msg.submessages.len() == 1
+    match msg.submessages[0] {
+        .Data { reader_id, writer_id, writer_sn, payload, payload_is_key, inline_qos, .. } => {
+            // readerId ENTITYID_UNKNOWN, writerId {00 00 01, 0x03 = user writer without key}
+            assert reader_id == blood_rtps.ENTITYID_UNKNOWN
+            assert writer_id.key[0] == 0 && writer_id.key[1] == 0 && writer_id.key[2] == 1
+            assert writer_id.kind == 0x03
+            assert writer_sn.high == 0 && writer_sn.low == 1
+            assert writer_sn == blood_rtps.SequenceNumber.from_u64(1)
+            assert !payload_is_key
+            assert inline_qos.len() == 0
+            match payload {
+                .Some(pl) => {
+                    // The payload is the whole 20-byte sample, encapsulation included; the
+                    // 16 bytes after the header are the CDR body.
+                    assert pl.encapsulation()[0] == 0 && pl.encapsulation()[1] == 1
+                    assert pl.encapsulation()[2] == 0 && pl.encapsulation()[3] == 0
+                    assert pl.len() == 20
+                    assert std.bytes.eq(pl.bytes, CDR_LE_51)
+                    assert pl.data().len() == 16 && pl.data()[0] == 7 && pl.data()[15] == 0
+                }
+                .None => assert false,
+            }
+        }
+        _ => assert false,
+    }
+    // Canonical reconstruction: encoding the decoded message yields the same 64 bytes, and so
+    // does building the message from its fields.
+    let again = blood_rtps.encode(msg, .LittleEndian)?
+    assert again.len() == 64
+    assert std.bytes.eq(again, v)
+    let m = sample_message()
+    m.push(sample_data(CDR_LE_51, 1))
+    let built = blood_rtps.encode(m, .LittleEndian)?
+    assert std.bytes.eq(built, v)
+    // octetsToInlineQos 20 (the offset read from the start of the content) names the same place.
+    let twenty = v
+    twenty[26] = 20
+    assert delivered(decode(twenty, mut blood_rtps.ParseStats.new())?) == 1
+}
+
+test "every truncation of the 64-byte vector is rejected or empty; none delivers" {
+    let v = vector_52()
+    for cut in 0..64 {
+        // cut 20 leaves only the header: a well-formed message with no submessages, checked below
+        if cut == 20 {
+            continue
+        }
+        let stats = blood_rtps.ParseStats.new()
+        let outcome = decode(v[..cut], mut stats)
+        match outcome {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                if cut < 24 {
+                    // the header or the submessage header is cut
+                    assert e is .Truncated { .. }
+                } else {
+                    // DATA still claims 40 octets of content
+                    assert e is .SubmessageOverrun { at: 24, needed: 40, .. }
+                }
+                assert stats.malformed == 1
+            },
+        }
+    }
+    // cut 20: only the header, a message with no submessages
+    let stats20 = blood_rtps.ParseStats.new()
+    let bare = decode(v[..20], mut stats20)?
+    assert bare.submessages.len() == 0 && delivered(bare) == 0
+    assert stats20.malformed == 0
+}
+
+test "bad magic and unknown major version are rejected; every minor version is accepted" {
+    let v = vector_52()
+    let not_rtps: [u8; 64] = b"\x52\x54\x50\x5a\x02\x03\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x15\x05\x28\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x01\x03\x00\x00\x00\x00\x01\x00\x00\x00\x00\x01\x00\x00\x07\x00\x00\x00\x46\x00\x00\x00\x04\x00\x00\x00abc\x00"
+    let stats = blood_rtps.ParseStats.new()
+    match decode(not_rtps, mut stats) {
+        .Err(e) => assert e is .BadMagic { at: 0 },
+        .Ok(_) => assert false,
+    }
+    assert stats.malformed == 1
+    for major in [1u8, 3, 255] {
+        let other = v
+        other[4] = major
+        let s2 = blood_rtps.ParseStats.new()
+        match decode(other, mut s2) {
+            .Err(e) => assert e is .UnsupportedVersion { at: 4, minor: 3, .. },
+            .Ok(_) => assert false,
+        }
+        assert s2.malformed == 1
+    }
+    for minor in [0u8, 1, 2, 5, 9] {
+        let other = v
+        other[5] = minor
+        let m = decode(other, mut blood_rtps.ParseStats.new())?
+        assert m.header.version.minor == minor
+        assert delivered(m) == 1
+    }
+}
+
+test "two submessages: INFO_SRC then DATA, and DATA then HEARTBEAT" {
+    let info_src: [u8; 24] = b"\x0c\x01\x14\x00\x00\x00\x00\x00\x02\x03\x01\x10\xde\xad\xbe\xef\xfe\xed\xba\xbe\xca\xfe\x00\x01"
+    let m = decode(joined3(header_52(), info_src, data_52()), mut blood_rtps.ParseStats.new())?
+    assert m.submessages.len() == 2
+    match m.submessages[0] {
+        .InfoSource { version, vendor_id, guid_prefix } => {
+            assert version.major == 2 && version.minor == 3
+            assert vendor_id.bytes[0] == 0x01 && vendor_id.bytes[1] == 0x10
+            let p = guid_prefix.bytes
+            assert p[0] == 0xde && p[1] == 0xad && p[2] == 0xbe && p[3] == 0xef
+            assert p[4] == 0xfe && p[5] == 0xed && p[6] == 0xba && p[7] == 0xbe
+            assert p[8] == 0xca && p[9] == 0xfe && p[10] == 0 && p[11] == 1
+        }
+        _ => assert false,
+    }
+    assert delivered(m) == 1
+
+    let m2 = decode(joined3(header_52(), data_52(), heartbeat_le()), mut blood_rtps.ParseStats.new())?
+    assert m2.submessages.len() == 2
+    match m2.submessages[1] {
+        .Heartbeat { reader_id, writer_id, first_sn, last_sn, count, is_final, liveliness } => {
+            assert reader_id == blood_rtps.ENTITYID_UNKNOWN
+            assert writer_id == blood_rtps.EntityId { key: [0, 0, 1], kind: 0x03 }
+            assert first_sn == blood_rtps.SequenceNumber.from_u64(1)
+            assert last_sn == blood_rtps.SequenceNumber.from_u64(10)
+            assert count == 2 && is_final && !liveliness
+        }
+        _ => assert false,
+    }
+    assert delivered(m2) == 1
+}
+
+test "an unknown extension is kept as Unknown, counted, and the rest is still decoded" {
+    // A vendor-specific submessage (0x80) and one in the DDS-Security range (0x31) around the DATA.
+    let vendor: [u8; 12] = b"\x80\x01\x08\x00\xaa\xbb\xcc\xdd\xee\xff\x00\x00"
+    let security: [u8; 8] = b"\x31\x01\x04\x00\x01\x02\x03\x04"
+    let stats = blood_rtps.ParseStats.new()
+    let m = decode(joined4(header_52(), vendor, data_52(), security), mut stats)?
+    assert stats.unknown_submessages == 2 && stats.invalid_submessages == 0 && stats.malformed == 0
+    assert m.submessages.len() == 3
+    match m.submessages[0] {
+        .Unknown { id, flags, body } => {
+            assert id == 0x80 && flags == 1 && body.len() == 8 && body[0] == 0xaa && body[7] == 0
+        }
+        _ => assert false,
+    }
+    match m.submessages[2] {
+        .Unknown { id, flags, body } => {
+            assert id == 0x31 && flags == 1 && body.len() == 4 && body[3] == 4
+        }
+        _ => assert false,
+    }
+    assert delivered(m) == 1
+    // Encoding keeps an unknown submessage verbatim.
+    let again = blood_rtps.encode(m, .LittleEndian)?
+    assert std.bytes.eq(again, joined4(header_52(), vendor, data_52(), security))
+}
+
+test "zero length: PAD and INFO_TS may be empty; any other kind runs to the end of the message" {
+    let pad_empty: [u8; 4] = b"\x01\x01\x00\x00"
+    let ts_invalid: [u8; 4] = b"\x09\x03\x00\x00"
+    let stats = blood_rtps.ParseStats.new()
+    let m = decode(joined4(header_52(), pad_empty, ts_invalid, data_52()), mut stats)?
+    assert stats.malformed == 0 && stats.invalid_submessages == 0
+    assert m.submessages.len() == 3
+    match m.submessages[0] {
+        .Pad { length } => assert length == 0,
+        _ => assert false,
+    }
+    match m.submessages[1] {
+        .InfoTimestamp { timestamp } => assert timestamp is .None,
+        _ => assert false,
+    }
+    assert delivered(m) == 1
+
+    // octetsToNextHeader == 0 on a kind other than PAD/INFO_TS: the submessage is the last
+    // one and extends to the end of the message (§ 9.4.5.1).
+    let data_to_end: [u8; 44] = b"\x15\x05\x00\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x01\x03\x00\x00\x00\x00\x01\x00\x00\x00\x00\x01\x00\x00\x07\x00\x00\x00\x46\x00\x00\x00\x04\x00\x00\x00abc\x00"
+    let m2 = decode(joined(header_52(), data_to_end), mut blood_rtps.ParseStats.new())?
+    assert m2.submessages.len() == 1 && delivered(m2) == 1
+    // An empty DATA is invalid, not a delivery.
+    let empty: [u8; 4] = b"\x15\x05\x00\x00"
+    let stats3 = blood_rtps.ParseStats.new()
+    let m3 = decode(joined(header_52(), empty), mut stats3)?
+    assert m3.submessages.len() == 1 && delivered(m3) == 0
+    assert stats3.invalid_submessages == 1
+
+    // The encoder writes a zero length only for PAD and an invalidated INFO_TS.
+    let pads = sample_message()
+    pads.push(blood_rtps.Submessage.Pad { length: 0 })
+    pads.push(blood_rtps.Submessage.InfoTimestamp { timestamp: .None })
+    pads.push(sample_data(CDR_LE_51, 1))
+    let bytes = blood_rtps.encode(pads, .LittleEndian)?
+    assert bytes.len() == 72
+    assert bytes[22] == 0 && bytes[23] == 0
+    assert bytes[26] == 0 && bytes[27] == 0
+    assert bytes[28] == 0x15 && bytes[30] == 0x28 && bytes[31] == 0
+    let d = data_52()
+    assert std.bytes.eq(bytes[32..], d[4..])
+}
+
+test "incompatible flags and invalid fields make the DATA invalid: error, counter, no delivery" {
+    let v = vector_52()
+    // 0: D and K both set; 1: extraFlags not zero; 2: octetsToInlineQos neither 16 nor 20;
+    // 3: writerSN zero; 4: writerSN SEQUENCE_NUMBER_UNKNOWN; 5: payload cut to nothing.
+    for case in 0..6 {
+        let bytes = v
+        if case == 0 {
+            bytes[21] = 0x0d
+        }
+        if case == 1 {
+            bytes[24] = 0x01
+        }
+        if case == 2 {
+            bytes[26] = 17
+        }
+        if case == 3 {
+            bytes[40] = 0
+        }
+        if case == 4 {
+            bytes[36] = 0xff
+            bytes[37] = 0xff
+            bytes[38] = 0xff
+            bytes[39] = 0xff
+            bytes[40] = 0
+        }
+        let stats = blood_rtps.ParseStats.new()
+        let m = if case == 5 {
+            bytes[22] = 20
+            decode(bytes[..44], mut stats)?
+        } else {
+            decode(bytes, mut stats)?
+        }
+        assert delivered(m) == 0
+        assert stats.invalid_submessages == 1 && stats.malformed == 0
+        match m.submessages[0] {
+            .Invalid { id, flags, error, body } => {
+                assert id == 0x15
+                assert body.len() == if case == 5 { 20 } else { 40 }
+                match case {
+                    0 => {
+                        assert flags == 0x0d
+                        assert error is .IncompatibleFlags { at: 20, id: 0x15, flags: 0x0d }
+                    }
+                    1 => assert error is .IncompatibleFlags { at: 20, id: 0x15, flags: 0x05 },
+                    2 => assert error is .BadInlineQosOffset { at: 26, value: 17 },
+                    3 => assert error is .InvalidSequenceNumber { at: 32 },
+                    4 => assert error is .InvalidSequenceNumber { at: 32 },
+                    5 => assert error is .InvalidPayload { at: 44, len: 0 },
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "structural damage fails the whole datagram: overrun and stray octets" {
+    let v = vector_52()
+    // octetsToNextHeader 256 with 40 octets of content
+    let over = v
+    over[22] = 0x00
+    over[23] = 0x01
+    let stats = blood_rtps.ParseStats.new()
+    match decode(over, mut stats) {
+        .Err(e) => assert e is .SubmessageOverrun { at: 24, needed: 256, available: 40 },
+        .Ok(_) => assert false,
+    }
+    assert stats.malformed == 1
+    // one to three octets after a complete submessage cannot hold a header
+    let stray = joined(v, b"\x00\x00")
+    let stats2 = blood_rtps.ParseStats.new()
+    match decode(stray, mut stats2) {
+        .Err(e) => assert e is .Truncated { at: 64, needed: 4 },
+        .Ok(_) => assert false,
+    }
+    assert stats2.malformed == 1
+    // a known submessage whose body is shorter than its fixed fields is invalid, not fatal:
+    // HEARTBEAT announcing 12 octets, which hold only the two EntityIds and four more octets
+    let short_hb: [u8; 16] = b"\x07\x01\x0c\x00\x00\x00\x00\x00\x00\x00\x01\x03\x00\x00\x00\x00"
+    let stats3 = blood_rtps.ParseStats.new()
+    let m = decode(joined3(header_52(), short_hb, data_52()), mut stats3)?
+    assert stats3.invalid_submessages == 1 && delivered(m) == 1
+    match m.submessages[0] {
+        .Invalid { id, error, .. } => {
+            assert id == 0x07
+            assert error is .SubmessageTooShort { at: 20, needed: 28, available: 12, .. }
+        }
+        _ => assert false,
+    }
+}
+
+test "a big-endian sample inside a little-endian submessage keeps its own encapsulation" {
+    let cdr_be: [u8; 20] = b"\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x46\x00\x00\x00\x04abc\x00"
+    let head: [u8; 24] = b"\x15\x05\x28\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x00\x01\x03\x00\x00\x00\x00\x01\x00\x00\x00"
+    let m = decode(joined(header_52(), joined(head, cdr_be)), mut blood_rtps.ParseStats.new())?
+    assert delivered(m) == 1
+    match m.submessages[0] {
+        .Data { payload, .. } => match payload {
+            .Some(pl) => {
+                assert pl.encapsulation()[0] == 0 && pl.encapsulation()[1] == 0
+                assert std.bytes.eq(pl.bytes, cdr_be)
+                // the body starts with the big-endian id 7
+                assert pl.data()[3] == 7
+            }
+            .None => assert false,
+        },
+        _ => assert false,
+    }
+    // and the same DATA written as a big-endian submessage
+    let be: [u8; 24] = b"\x15\x04\x00\x28\x00\x00\x00\x10\x00\x00\x00\x00\x00\x00\x01\x03\x00\x00\x00\x00\x00\x00\x00\x01"
+    let bytes = joined3(header_52(), be, CDR_LE_51)
+    let m2 = decode(bytes, mut blood_rtps.ParseStats.new())?
+    assert delivered(m2) == 1
+    match m2.submessages[0] {
+        .Data { writer_sn, payload, .. } => {
+            assert writer_sn == blood_rtps.SequenceNumber.from_u64(1)
+            match payload {
+                .Some(pl) => assert std.bytes.eq(pl.bytes, CDR_LE_51),
+                .None => assert false,
+            }
+        }
+        _ => assert false,
+    }
+    let again = blood_rtps.encode(m2, .BigEndian)?
+    assert std.bytes.eq(again, bytes)
+}
+
+test "every kind round trips in both byte orders and re-encodes to the same bytes" {
+    let set = blood_rtps.SequenceNumberSet.from_base(blood_rtps.SequenceNumber.from_u64(1))
+    let g = blood_rtps.SequenceNumberSet.from_base(blood_rtps.SequenceNumber.from_u64(7))
+    match (set, g) {
+        (.Some(s), .Some(gap_list)) => {
+            assert s.insert(blood_rtps.SequenceNumber.from_u64(1))
+            assert s.insert(blood_rtps.SequenceNumber.from_u64(32))
+            assert s.insert(blood_rtps.SequenceNumber.from_u64(33))
+            assert gap_list.insert(blood_rtps.SequenceNumber.from_u64(9))
+            let qos = Vec.new<blood_rtps.Parameter>()
+            qos.push(blood_rtps.Parameter { id: blood_rtps.PID_TOPIC_NAME, value: [9u8, 8, 7, 6, 5].to_vec() })
+            let m = blood_rtps.Message.new(blood_rtps.MessageHeader {
+                version: blood_rtps.PROTOCOL_VERSION,
+                vendor_id: blood_rtps.VENDORID_UNKNOWN,
+                guid_prefix: blood_rtps.GuidPrefix.of([0xde, 0xad, 0xbe, 0xef, 0xfe, 0xed, 0xba, 0xbe, 0xca, 0xfe, 0, 1]),
+            })
+            m.push(blood_rtps.Submessage.InfoSource {
+                version: blood_rtps.ProtocolVersion { major: 2, minor: 3 },
+                vendor_id: blood_rtps.VendorId { bytes: [0x01, 0x10] },
+                guid_prefix: blood_rtps.GuidPrefix.of([9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9]),
+            })
+            m.push(blood_rtps.Submessage.InfoDestination { guid_prefix: blood_rtps.GUID_PREFIX_UNKNOWN })
+            m.push(blood_rtps.Submessage.InfoTimestamp { timestamp: .Some(blood_rtps.Time { seconds: 100, fraction: 0x40000000 }) })
+            m.push(blood_rtps.Submessage.Pad { length: 4 })
+            m.push(blood_rtps.Submessage.Heartbeat {
+                reader_id: blood_rtps.ENTITYID_UNKNOWN,
+                writer_id: blood_rtps.EntityId { key: [0, 0, 1], kind: 0x03 },
+                first_sn: blood_rtps.SequenceNumber.from_u64(1),
+                last_sn: blood_rtps.SequenceNumber.from_u64(10),
+                count: 2,
+                is_final: true,
+                liveliness: true,
+            })
+            m.push(blood_rtps.Submessage.AckNack {
+                reader_id: blood_rtps.EntityId { key: [0, 0, 1], kind: 0x04 },
+                writer_id: blood_rtps.EntityId { key: [0, 0, 1], kind: 0x03 },
+                reader_sn_state: s,
+                count: 7,
+                is_final: false,
+            })
+            m.push(blood_rtps.Submessage.Gap {
+                reader_id: blood_rtps.ENTITYID_UNKNOWN,
+                writer_id: blood_rtps.EntityId { key: [0, 0, 1], kind: 0x03 },
+                gap_start: blood_rtps.SequenceNumber.from_u64(5),
+                gap_list,
+            })
+            let uni = Vec.new<blood_rtps.Locator>()
+            uni.push(blood_rtps.Locator.udp4(127, 0, 0, 1, 7411))
+            let multi = Vec.new<blood_rtps.Locator>()
+            multi.push(blood_rtps.PortMapping.spdp_multicast_locator(blood_rtps.DEFAULT_PORT_MAPPING, 0)?)
+            m.push(blood_rtps.Submessage.InfoReply { unicast: uni, multicast: multi })
+            let mut_data = blood_rtps.Submessage.Data {
+                reader_id: blood_rtps.ENTITYID_UNKNOWN,
+                writer_id: blood_rtps.EntityId { key: [0, 0, 1], kind: 0x03 },
+                writer_sn: blood_rtps.SequenceNumber.from_u64(4),
+                inline_qos: qos,
+                payload: blood_rtps.SerializedPayload.new(CDR_LE_51),
+                payload_is_key: false,
+            }
+            m.push(mut_data)
+            let reps: [blood_rtps.Endianness; 2] = [blood_rtps.Endianness.LittleEndian, blood_rtps.Endianness.BigEndian]
+            for rep in reps {
+                let bytes = blood_rtps.encode(m, rep)?
+                let stats = blood_rtps.ParseStats.new()
+                let back = decode(bytes, mut stats)?
+                assert stats.malformed == 0 && stats.invalid_submessages == 0 && stats.unknown_submessages == 0
+                assert back.submessages.len() == 9
+                assert blood_rtps.Message.text(back) == blood_rtps.Message.text(m)
+                let again = blood_rtps.encode(back, rep)?
+                assert std.bytes.eq(again, bytes)
+                // The last submessage is the DATA: E | Q | D, with 20 octets of fixed fields,
+                // 16 of parameters and the 20-octet payload.
+                let data_header = bytes.len() - 60
+                assert bytes[data_header] == 0x15
+                assert bytes[data_header + 1] == if rep == blood_rtps.Endianness.LittleEndian { 0x07 } else { 0x06 }
+                assert bytes[data_header + 40] == 0x00 && bytes[data_header + 41] == 0x01
+                // ACKNACK bitmap for 33 bits: two words
+                let ack_text = "acknack 00000104 -> 00000103 base 1 bits 33 count 7 final false"
+                assert blood_rtps.Message.text(back).contains(ack_text)
+            }
+        }
+        _ => assert false,
+    }
+}
+
+test "submessages start on four-octet boundaries; padding is part of the preceding payload" {
+    let m = sample_message()
+    let odd: [u8; 6] = b"\x00\x01\x00\x00\xaa\xbb"
+    m.push(blood_rtps.Submessage.Data {
+        reader_id: blood_rtps.ENTITYID_UNKNOWN,
+        writer_id: blood_rtps.EntityId { key: [0, 0, 1], kind: 0x03 },
+        writer_sn: blood_rtps.SequenceNumber.from_u64(1),
+        inline_qos: [],
+        payload: blood_rtps.SerializedPayload.new(odd),
+        payload_is_key: false,
+    })
+    let alone = blood_rtps.encode(m, .LittleEndian)?
+    assert alone.len() == 50 && alone[22] == 26 && alone[23] == 0
+    assert alone[49] == 0xbb
+    m.push(sample_heartbeat())
+    let bytes = blood_rtps.encode(m, .LittleEndian)?
+    // DATA: 4 + 20 + 6 + 2 padding = 32 octets, so HEARTBEAT starts at 52
+    assert bytes.len() == 84 && bytes[52] == 0x07
+    assert bytes[22] == 28 && bytes[23] == 0
+    assert bytes[50] == 0 && bytes[51] == 0
+    let back = decode(bytes, mut blood_rtps.ParseStats.new())?
+    assert back.submessages.len() == 2
+    match back.submessages[0] {
+        .Data { payload, .. } => match payload {
+            .Some(pl) => {
+                assert pl.len() == 8
+                assert pl.data()[0] == 0xaa && pl.data()[1] == 0xbb && pl.data()[3] == 0
+            }
+            .None => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "inline QoS: parameters follow the sequence number; unknown ones are skipped and counted" {
+    // DATA with Q and D: 24 octets of header and fixed fields, then the parameter list, then
+    // the payload. octetsToNextHeader counts list + payload.
+    let fixed: [u8; 8] = b"\x00\x00\x10\x00\x00\x00\x00\x00"
+    let fixed_rest: [u8; 12] = b"\x00\x00\x01\x03\x00\x00\x00\x00\x01\x00\x00\x00"
+    let known: [u8; 8] = b"\x05\x00\x04\x00\x04\x00\x00\x00"
+    let pad: [u8; 8] = b"\x00\x00\x04\x00\x00\x00\x00\x00"
+    let ignorable: [u8; 8] = b"\x12\x34\x04\x00\xde\xad\xbe\xef"
+    let vendor: [u8; 12] = b"\x01\x80\x08\x00\x01\x02\x03\x04\x05\x06\x00\x00"
+    let sentinel: [u8; 4] = b"\x01\x00\x00\x00"
+    let stats = blood_rtps.ParseStats.new()
+    let bytes = joined(b"\x15\x07\x50\x00", fixed)
+    bytes.push_bytes(fixed_rest)
+    bytes.push_bytes(known)
+    bytes.push_bytes(pad)
+    bytes.push_bytes(ignorable)
+    bytes.push_bytes(vendor)
+    bytes.push_bytes(sentinel)
+    bytes.push_bytes(CDR_LE_51)
+    let m = decode(joined(header_52(), bytes), mut stats)?
+    assert stats.ignored_parameters == 2 && stats.invalid_submessages == 0
+    assert delivered(m) == 1
+    match m.submessages[0] {
+        .Data { inline_qos, payload, .. } => {
+            assert inline_qos.len() == 1
+            assert inline_qos[0].id == blood_rtps.PID_TOPIC_NAME
+            assert std.bytes.eq(inline_qos[0].value, [4, 0, 0, 0])
+            match payload {
+                .Some(pl) => assert std.bytes.eq(pl.bytes, CDR_LE_51),
+                .None => assert false,
+            }
+        }
+        _ => assert false,
+    }
+    // a must-understand parameter that is not known invalidates the submessage (Table 9.6):
+    // id 0x5001, little-endian, in the range DDS-Security reserves
+    let must: [u8; 8] = b"\x01\x50\x04\x00\x00\x00\x00\x00"
+    let short = joined(b"\x15\x07\x34\x00", fixed)
+    short.push_bytes(fixed_rest)
+    short.push_bytes(must)
+    short.push_bytes(sentinel)
+    short.push_bytes(CDR_LE_51)
+    let stats2 = blood_rtps.ParseStats.new()
+    let m2 = decode(joined(header_52(), short), mut stats2)?
+    assert delivered(m2) == 0 && stats2.invalid_submessages == 1
+    match m2.submessages[0] {
+        .Invalid { error, .. } => assert error is .MustUnderstandParameter { at: 44, id: 0x5001 },
+        _ => assert false,
+    }
+    // a length that is not a multiple of four, and one that runs past the list
+    let odd_len: [u8; 8] = b"\x05\x00\x03\x00\x01\x02\x03\x00"
+    let bytes3 = joined(b"\x15\x07\x34\x00", fixed)
+    bytes3.push_bytes(fixed_rest)
+    bytes3.push_bytes(odd_len)
+    bytes3.push_bytes(sentinel)
+    bytes3.push_bytes(CDR_LE_51)
+    let m3 = decode(joined(header_52(), bytes3), mut blood_rtps.ParseStats.new())?
+    match m3.submessages[0] {
+        .Invalid { error, .. } => assert error is .InvalidParameterList { at: 46 },
+        _ => assert false,
+    }
+    let over_len: [u8; 8] = b"\x05\x00\x40\x00\x01\x02\x03\x04"
+    let bytes4 = joined(b"\x15\x07\x34\x00", fixed)
+    bytes4.push_bytes(fixed_rest)
+    bytes4.push_bytes(over_len)
+    bytes4.push_bytes(sentinel)
+    bytes4.push_bytes(CDR_LE_51)
+    let m4 = decode(joined(header_52(), bytes4), mut blood_rtps.ParseStats.new())?
+    match m4.submessages[0] {
+        .Invalid { error, .. } => assert error is .InvalidParameterList { at: 44 },
+        _ => assert false,
+    }
+}
+
+test "encode_parameters pads each value to four octets and ends with the sentinel" {
+    let out: Vec<u8> = []
+    let params: [blood_rtps.Parameter; 2] = [
+        blood_rtps.Parameter { id: blood_rtps.PID_TOPIC_NAME, value: [1u8, 2, 3, 4, 5].to_vec() },
+        blood_rtps.Parameter { id: blood_rtps.PID_TYPE_NAME, value: b"abc\x00".to_vec() },
+    ]
+    blood_rtps.encode_parameters(mut out, true, params)?
+    let expected: [u8; 24] = b"\x05\x00\x08\x00\x01\x02\x03\x04\x05\x00\x00\x00\x07\x00\x04\x00abc\x00\x01\x00\x00\x00"
+    assert std.bytes.eq(out, expected)
+    let huge = Vec.with_capacity<u8>(70000)
+    while huge.len() < 70000 {
+        huge.push(0)
+    }
+    let big = blood_rtps.Parameter { id: 0x1234, value: huge }
+    let outcome: Result<(), blood_rtps.Error> = try blood_rtps.encode_parameters(mut out, true, [big])
+    match outcome {
+        .Ok(_) => assert false,
+        .Err(e) => assert e is .ParameterTooLarge { id: 0x1234, len: 70000 },
+    }
+}
+
+test "the encoder refuses what the decoder would reject" {
+    let m = sample_message()
+    m.push(sample_data(CDR_LE_51, 0))
+    let outcome: Result<Vec<u8>, blood_rtps.Error> = try blood_rtps.encode(m, .LittleEndian)
+    match outcome {
+        .Ok(_) => assert false,
+        .Err(e) => assert e is .InvalidSequenceNumber { .. },
+    }
+    let tiny: [u8; 2] = b"\x00\x01"
+    let m2 = sample_message()
+    m2.push(blood_rtps.Submessage.Data {
+        reader_id: blood_rtps.ENTITYID_UNKNOWN,
+        writer_id: blood_rtps.EntityId { key: [0, 0, 1], kind: 0x03 },
+        writer_sn: blood_rtps.SequenceNumber.from_u64(1),
+        inline_qos: [],
+        payload: .Some(blood_rtps.SerializedPayload { bytes: tiny }),
+        payload_is_key: false,
+    })
+    let outcome2: Result<Vec<u8>, blood_rtps.Error> = try blood_rtps.encode(m2, .LittleEndian)
+    match outcome2 {
+        .Ok(_) => assert false,
+        .Err(e) => assert e is .InvalidPayload { len: 2, .. },
+    }
+    let big_payload = Vec.with_capacity<u8>(65530)
+    while big_payload.len() < 65530 {
+        big_payload.push(0)
+    }
+    let m3 = sample_message()
+    m3.push(blood_rtps.Submessage.Data {
+        reader_id: blood_rtps.ENTITYID_UNKNOWN,
+        writer_id: blood_rtps.EntityId { key: [0, 0, 1], kind: 0x03 },
+        writer_sn: blood_rtps.SequenceNumber.from_u64(1),
+        inline_qos: [],
+        payload: blood_rtps.SerializedPayload.new(big_payload.view_of()),
+        payload_is_key: false,
+    })
+    let outcome3: Result<Vec<u8>, blood_rtps.Error> = try blood_rtps.encode(m3, .LittleEndian)
+    match outcome3 {
+        .Ok(_) => assert false,
+        .Err(e) => assert e is .SubmessageTooLarge { id: 0x15, len: 65550 },
+    }
+}
+
+test "a random single-byte mutation never delivers a sample it did not carry" (seed: u64, mut t: std.Tape) {
+    let v = vector_52()
+    let at = t.pick(64)
+    let mask = (t.pick(255) + 1).to_u8()
+    let bytes = v
+    bytes[at] = bytes[at] ^ mask
+    let stats = blood_rtps.ParseStats.new()
+    let outcome = decode(bytes, mut stats)
+    // Samples delivered although the mutation was outside the payload region (44..64) and
+    // differs from the carried one: a corrupted delivery.
+    let corrupted: u64 = 0
+    match outcome {
+        .Err(_) => (),
+        .Ok(m) => {
+            for sub in m.submessages {
+                match sub {
+                    .Data { payload, .. } => match payload {
+                        .Some(pl) => {
+                            if at < 44 && !std.bytes.eq(pl.bytes, CDR_LE_51) {
+                                corrupted += 1
+                            }
+                        }
+                        .None => (),
+                    },
+                    _ => (),
+                }
+            }
+        },
+    }
+    assert corrupted == 0
+}

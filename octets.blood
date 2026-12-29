@@ -1,0 +1,231 @@
+namespace blood_rtps
+
+// Octet-level helpers shared by the submessage decoders and encoders. Reading goes through a
+// cursor bounded by the end of the submessage, so a submessage can never read into the next
+// one; positions are offsets in the whole datagram, so errors can name them.
+
+/// A read cursor over one datagram, limited to the submessage being decoded.
+@derive(Copy)
+priv struct Cursor {
+    r: std.bytes.Reader
+    little: bool
+    end: u64
+}
+
+/// A cursor over `data` that may read up to the end of the datagram.
+priv fn cursor_new(data: [u8]) -> Cursor {
+    Cursor { r: std.bytes.Reader.new(data), little: true, end: data.len() }
+}
+
+/// Offset of the next octet in the datagram.
+priv fn cur_pos(c: Cursor) -> u64 {
+    c.r.pos()
+}
+
+/// Octets left before the end of the submessage.
+priv fn cur_left(c: Cursor) -> u64 {
+    c.end - c.r.pos()
+}
+
+/// True when the submessage is little-endian.
+priv fn cur_little(c: Cursor) -> bool {
+    c.little
+}
+
+/// Sets the byte order and the end of the submessage being decoded.
+priv fn cur_limit(mut c: Cursor, little: bool, end: u64) {
+    c.little = little
+    c.end = end
+}
+
+/// Fails unless at least `n` octets remain in the submessage.
+priv fn need(c: Cursor, n: u64) fails { Error } {
+    if cur_left(c) < n {
+        fail Error.Truncated { at: c.r.pos(), needed: n }
+    }
+}
+
+/// Moves to absolute offset `at` (the end of a submessage), never backwards.
+priv fn cur_seek(mut c: Cursor, at: u64) {
+    let _ = c.r.seek(at)
+}
+
+/// Skips `n` octets that exist but are not interpreted.
+priv fn cur_skip(mut c: Cursor, n: u64) fails { Error } {
+    need(c, n)?
+    let _ = c.r.skip(n)
+}
+
+priv fn read_u8(mut c: Cursor) -> u8 fails { Error } {
+    need(c, 1)?
+    match c.r.u8() {
+        .Some(v) => v,
+        .None => fail Error.Truncated { at: c.r.pos(), needed: 1 },
+    }
+}
+
+priv fn read_u16(mut c: Cursor) -> u16 fails { Error } {
+    need(c, 2)?
+    let v = if c.little { c.r.u16_le() } else { c.r.u16_be() }
+    match v {
+        .Some(x) => x,
+        .None => fail Error.Truncated { at: c.r.pos(), needed: 2 },
+    }
+}
+
+priv fn read_u32(mut c: Cursor) -> u32 fails { Error } {
+    need(c, 4)?
+    let v = if c.little { c.r.u32_le() } else { c.r.u32_be() }
+    match v {
+        .Some(x) => x,
+        .None => fail Error.Truncated { at: c.r.pos(), needed: 4 },
+    }
+}
+
+priv fn read_i32(mut c: Cursor) -> i32 fails { Error } {
+    read_u32(mut c)?.to_i32()
+}
+
+/// Exactly `n` octets; borrows the datagram.
+priv fn read_bytes(mut c: Cursor, n: u64) -> [u8] fails { Error } {
+    need(c, n)?
+    match c.r.take(n) {
+        .Some(b) => b,
+        .None => fail Error.Truncated { at: c.r.pos(), needed: n },
+    }
+}
+
+/// Exactly `n` octets cut from `data` at the cursor, which then advances past them. Unlike
+/// `read_bytes`, the slice borrows the caller's `data`, not the cursor, so it may be kept in
+/// a value that outlives the cursor.
+priv fn take_from(mut c: Cursor, data: [u8], n: u64) -> [u8] fails { Error } {
+    need(c, n)?
+    let at = cur_pos(c)
+    cur_seek(mut c, at + n)
+    data[at .. at + n]
+}
+
+priv fn read_entity(mut c: Cursor) -> EntityId fails { Error } {
+    let b = read_bytes(mut c, 4)?
+    EntityId { key: [b[0], b[1], b[2]], kind: b[3] }
+}
+
+priv fn read_prefix(mut c: Cursor) -> GuidPrefix fails { Error } {
+    let b = read_bytes(mut c, 12)?
+    GuidPrefix { bytes: [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11]] }
+}
+
+priv fn read_vendor(mut c: Cursor) -> VendorId fails { Error } {
+    let b = read_bytes(mut c, 2)?
+    VendorId { bytes: [b[0], b[1]] }
+}
+
+/// SequenceNumber: high half first (§ 9.4.2.4).
+priv fn read_sn(mut c: Cursor) -> SequenceNumber fails { Error } {
+    let high = read_i32(mut c)?
+    let low = read_u32(mut c)?
+    SequenceNumber { high, low }
+}
+
+priv fn read_time(mut c: Cursor) -> Time fails { Error } {
+    let seconds = read_i32(mut c)?
+    let fraction = read_u32(mut c)?
+    Time { seconds, fraction }
+}
+
+/// SequenceNumberSet: bitmapBase, numBits, then one bitmap word per 32 bits (§ 9.4.2.5).
+priv fn read_snset(mut c: Cursor) -> SequenceNumberSet fails { Error } {
+    let base_at = cur_pos(c)
+    let base = read_sn(mut c)?
+    let num_bits = read_u32(mut c)?
+    let word_count = (num_bits.to_u64() + 31) / 32
+    if word_count * 4 > cur_left(c) {
+        fail Error.InvalidBitmap { at: base_at }
+    }
+    let words: Vec<u32> = Vec.with_capacity<u32>(word_count)
+    while words.len() < word_count {
+        words.push(read_u32(mut c)?)
+    }
+    SequenceNumberSet { base, num_bits, words }
+}
+
+priv fn read_locator(mut c: Cursor) -> Locator fails { Error } {
+    let kind = read_i32(mut c)?
+    let port = read_u32(mut c)?
+    let b = read_bytes(mut c, 16)?
+    Locator { kind, port, address: [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]] }
+}
+
+/// LocatorList: a count followed by that many locators (§ 9.4.2.8).
+priv fn read_locators(mut c: Cursor) -> Vec<Locator> fails { Error } {
+    let count_at = cur_pos(c)
+    let n = read_u32(mut c)?.to_u64()
+    if n * LOCATOR_BYTES > cur_left(c) {
+        fail Error.InvalidLocatorList { at: count_at }
+    }
+    let out: Vec<Locator> = Vec.with_capacity<Locator>(n)
+    while out.len() < n {
+        out.push(read_locator(mut c)?)
+    }
+    out
+}
+
+priv fn push_u16(mut out: Vec<u8>, little: bool, v: u16) {
+    if little { out.push_u16_le(v) } else { out.push_u16_be(v) }
+}
+
+priv fn push_u32(mut out: Vec<u8>, little: bool, v: u32) {
+    if little { out.push_u32_le(v) } else { out.push_u32_be(v) }
+}
+
+priv fn push_i32(mut out: Vec<u8>, little: bool, v: i32) {
+    push_u32(mut out, little, v.to_u32())
+}
+
+priv fn push_entity(mut out: Vec<u8>, e: EntityId) {
+    out.push_bytes(e.bytes())
+}
+
+priv fn push_prefix(mut out: Vec<u8>, p: GuidPrefix) {
+    out.push_bytes(p.bytes)
+}
+
+priv fn push_vendor(mut out: Vec<u8>, v: VendorId) {
+    out.push_bytes(v.bytes)
+}
+
+priv fn push_sn(mut out: Vec<u8>, little: bool, sn: SequenceNumber) {
+    push_i32(mut out, little, sn.high)
+    push_u32(mut out, little, sn.low)
+}
+
+priv fn push_time(mut out: Vec<u8>, little: bool, t: Time) {
+    push_i32(mut out, little, t.seconds)
+    push_u32(mut out, little, t.fraction)
+}
+
+/// Writes a set; the bitmap must have exactly one word per 32 bits of numBits.
+priv fn push_snset(mut out: Vec<u8>, little: bool, s: SequenceNumberSet) fails { Error } {
+    let word_count = (s.num_bits.to_u64() + 31) / 32
+    if s.words.len() != word_count {
+        fail Error.InvalidBitmap { at: out.len() }
+    }
+    push_sn(mut out, little, s.base)
+    push_u32(mut out, little, s.num_bits)
+    for w in s.words {
+        push_u32(mut out, little, w)
+    }
+}
+
+priv fn push_locator(mut out: Vec<u8>, little: bool, l: Locator) {
+    push_i32(mut out, little, l.kind)
+    push_u32(mut out, little, l.port)
+    out.push_bytes(l.address)
+}
+
+priv fn push_locators(mut out: Vec<u8>, little: bool, locators: [Locator]) {
+    push_u32(mut out, little, locators.len().to_u32())
+    for l in locators {
+        push_locator(mut out, little, l)
+    }
+}

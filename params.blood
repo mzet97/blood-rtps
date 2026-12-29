@@ -1,0 +1,128 @@
+namespace blood_rtps
+
+// ParameterList (RTPS 2.5 § 9.4.2.11): a list of {id, length, value} entries on four-octet
+// boundaries, ended by PID_SENTINEL. Each value is a CDR stream whose alignment starts right
+// after the length, so values are passed through as bytes and decoded by their owner.
+
+/// Parameter ids of version 2.5 (§ 9.6.4).
+pub const PID_PAD: u16 = 0x0000
+pub const PID_SENTINEL: u16 = 0x0001
+pub const PID_PARTICIPANT_LEASE_DURATION: u16 = 0x0002
+pub const PID_TOPIC_NAME: u16 = 0x0005
+pub const PID_TYPE_NAME: u16 = 0x0007
+pub const PID_PROTOCOL_VERSION: u16 = 0x0015
+pub const PID_VENDORID: u16 = 0x0016
+pub const PID_RELIABILITY: u16 = 0x001a
+pub const PID_DURABILITY: u16 = 0x001d
+pub const PID_UNICAST_LOCATOR: u16 = 0x002f
+pub const PID_MULTICAST_LOCATOR: u16 = 0x0030
+pub const PID_DEFAULT_UNICAST_LOCATOR: u16 = 0x0031
+pub const PID_METATRAFFIC_UNICAST_LOCATOR: u16 = 0x0032
+pub const PID_METATRAFFIC_MULTICAST_LOCATOR: u16 = 0x0033
+pub const PID_HISTORY: u16 = 0x0040
+pub const PID_DEFAULT_MULTICAST_LOCATOR: u16 = 0x0048
+pub const PID_PARTICIPANT_GUID: u16 = 0x0050
+pub const PID_BUILTIN_ENDPOINT_SET: u16 = 0x0058
+pub const PID_ENDPOINT_GUID: u16 = 0x005a
+pub const PID_KEY_HASH: u16 = 0x0070
+pub const PID_STATUS_INFO: u16 = 0x0071
+
+/// Table 9.6: the two high bits of a parameter id.
+pub const PARAM_VENDOR_SPECIFIC: u16 = 0x8000
+pub const PARAM_MUST_UNDERSTAND: u16 = 0x4000
+
+pub fn parameter_is_vendor_specific(id: u16) -> bool {
+    (id & PARAM_VENDOR_SPECIFIC) != 0
+}
+
+pub fn parameter_must_understand(id: u16) -> bool {
+    (id & PARAM_MUST_UNDERSTAND) != 0
+}
+
+/// True for every parameter id whose value this package interprets.
+pub fn parameter_known(id: u16) -> bool {
+    id == PID_PAD
+        || id == PID_SENTINEL
+        || id == PID_PARTICIPANT_LEASE_DURATION
+        || id == PID_TOPIC_NAME
+        || id == PID_TYPE_NAME
+        || id == PID_PROTOCOL_VERSION
+        || id == PID_VENDORID
+        || id == PID_RELIABILITY
+        || id == PID_DURABILITY
+        || id == PID_UNICAST_LOCATOR
+        || id == PID_MULTICAST_LOCATOR
+        || id == PID_DEFAULT_UNICAST_LOCATOR
+        || id == PID_METATRAFFIC_UNICAST_LOCATOR
+        || id == PID_METATRAFFIC_MULTICAST_LOCATOR
+        || id == PID_HISTORY
+        || id == PID_DEFAULT_MULTICAST_LOCATOR
+        || id == PID_PARTICIPANT_GUID
+        || id == PID_BUILTIN_ENDPOINT_SET
+        || id == PID_ENDPOINT_GUID
+        || id == PID_KEY_HASH
+        || id == PID_STATUS_INFO
+}
+
+/// One parameter: its id and the octets of its value (the padding up to the next parameter
+/// is not included). Decoded values own a copy of their octets.
+pub struct Parameter {
+    pub id: u16
+    pub value: Vec<u8>
+}
+
+/// Writes `params` ended by PID_SENTINEL. Every value is padded to the next four-octet
+/// boundary, as the list format requires.
+pub fn encode_parameters(mut out: Vec<u8>, little: bool, params: [Parameter]) fails { Error } {
+    for p in params {
+        let padded = (p.value.len() + 3) / 4 * 4
+        if padded > 65535 {
+            fail Error.ParameterTooLarge { id: p.id, len: p.value.len() }
+        }
+        let start = out.len()
+        push_u16(mut out, little, p.id)
+        push_u16(mut out, little, padded.to_u16())
+        out.push_bytes(p.value)
+        while (out.len() - start) % 4 != 0 {
+            out.push_byte(0)
+        }
+    }
+    push_u16(mut out, little, PID_SENTINEL)
+    push_u16(mut out, little, 0)
+}
+
+/// Reads a parameter list up to PID_SENTINEL or the end of the submessage. PID_PAD is
+/// skipped. An unknown id without the must-understand bit is skipped and counted; one with
+/// the bit fails (Table 9.6: the submessage is ignored, the message continues).
+priv fn decode_parameters(mut c: Cursor, data: [u8], mut stats: ParseStats) -> Vec<Parameter> fails { Error } {
+    let out: Vec<Parameter> = Vec.new<Parameter>()
+    while cur_left(c) > 0 {
+        let at = cur_pos(c)
+        let id = read_u16(mut c)?
+        let len = read_u16(mut c)?.to_u64()
+        if id == PID_SENTINEL {
+            return out
+        }
+        if len % 4 != 0 {
+            fail Error.InvalidParameterList { at: at + 2 }
+        }
+        if len > cur_left(c) {
+            fail Error.InvalidParameterList { at }
+        }
+        let value = take_from(mut c, data, len)?
+        if id == PID_PAD {
+            continue
+        }
+        if !parameter_known(id) {
+            if parameter_must_understand(id) {
+                fail Error.MustUnderstandParameter { at, id }
+            }
+            // Table 9.6: skip and ignore.
+            stats.ignored_parameters += 1
+            continue
+        }
+        let p = Parameter { id, value: value.to_vec() }
+        out.push(move p)
+    }
+    out
+}

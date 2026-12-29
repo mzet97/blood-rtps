@@ -1,0 +1,57 @@
+namespace blood_rtps
+
+// Well-known port mapping of the UDP PSM (RTPS 2.5 § 9.6.2). Each port is a base plus a gain
+// per domain and, for unicast, a gain per participant, plus a small offset per traffic type.
+
+/// The tunable parameters PB, DG, PG and d0..d3 of § 9.6.2.3. "Implementations must expose
+/// these parameters so they can be customized by the user."
+@derive(Copy, Eq, Show)
+pub struct PortMapping {
+    pub pb: u32
+    pub dg: u32
+    pub pg: u32
+    pub d0: u32
+    pub d1: u32
+    pub d2: u32
+    pub d3: u32
+}
+
+/// The values every implementation must use out of the box (§ 9.6.2.3).
+pub const DEFAULT_PORT_MAPPING: PortMapping = PortMapping { pb: 7400, dg: 250, pg: 2, d0: 0, d1: 10, d2: 1, d3: 11 }
+
+/// The multicast address every Participant must announce to and listen on (§ 9.6.2.4):
+/// 239.255.0.1, octets for Locator.udp4.
+pub const SPDP_MULTICAST_OCTETS: [u8; 4] = [239, 255, 0, 1]
+
+/// SPDP well-known multicast port: PB + DG * domainId + d0.
+pub fn PortMapping.spdp_multicast_port(m: PortMapping, domain: u32) -> u16 fails { Error } {
+    port16(m.pb + m.dg * domain + m.d0)?
+}
+
+/// SPDP well-known unicast port, also used by the SEDP endpoints by default:
+/// PB + DG * domainId + d1 + PG * participantId.
+pub fn PortMapping.spdp_unicast_port(m: PortMapping, domain: u32, participant: u32) -> u16 fails { Error } {
+    port16(m.pb + m.dg * domain + m.d1 + m.pg * participant)?
+}
+
+/// User multicast port: PB + DG * domainId + d2.
+pub fn PortMapping.user_multicast_port(m: PortMapping, domain: u32) -> u16 fails { Error } {
+    port16(m.pb + m.dg * domain + m.d2)?
+}
+
+/// User unicast port: PB + DG * domainId + d3 + PG * participantId.
+pub fn PortMapping.user_unicast_port(m: PortMapping, domain: u32, participant: u32) -> u16 fails { Error } {
+    port16(m.pb + m.dg * domain + m.d3 + m.pg * participant)?
+}
+
+/// The default SPDP multicast locator of a domain: 239.255.0.1 on the well-known port.
+pub fn PortMapping.spdp_multicast_locator(m: PortMapping, domain: u32) -> Locator fails { Error } {
+    Locator.udp4(239, 255, 0, 1, PortMapping.spdp_multicast_port(m, domain)?.to_u32())
+}
+
+fn port16(port: u32) -> u16 fails { Error } {
+    if port > 65535 {
+        fail Error.PortOutOfRange { port }
+    }
+    port.to_u16()
+}

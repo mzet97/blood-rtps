@@ -1,0 +1,289 @@
+// EntityIds, GUIDs, sequence numbers and their sets, locators, times and the well-known ports
+// of DDSI-RTPS 2.5 (§ 9.3, § 9.4.2, § 9.6.2). Expected octets are read from the specification.
+
+const HEADER: [u8; 20] = b"\x52\x54\x50\x53\x02\x03\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c"
+
+fn decode_types(data: [u8], mut stats: blood_rtps.ParseStats) -> Result<blood_rtps.Message, blood_rtps.Error> {
+    try { blood_rtps.decode(data, mut stats)? }
+}
+
+fn with_header(sub: [u8]) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(20 + sub.len())
+    v.push_bytes(HEADER)
+    v.push_bytes(sub)
+    v
+}
+
+test "predefined EntityIds carry the key octets and kinds of Table 9.2" {
+    assert std.bytes.eq(blood_rtps.EntityId.bytes(blood_rtps.ENTITYID_UNKNOWN), [0, 0, 0, 0x00])
+    assert std.bytes.eq(blood_rtps.EntityId.bytes(blood_rtps.ENTITYID_PARTICIPANT), [0, 0, 1, 0xc1])
+    assert std.bytes.eq(blood_rtps.EntityId.bytes(blood_rtps.ENTITYID_SEDP_BUILTIN_TOPIC_ANNOUNCEMENT_WRITER), [0, 0, 2, 0xc2])
+    assert std.bytes.eq(blood_rtps.EntityId.bytes(blood_rtps.ENTITYID_SEDP_BUILTIN_TOPIC_ANNOUNCEMENT_READER), [0, 0, 2, 0xc7])
+    assert std.bytes.eq(blood_rtps.EntityId.bytes(blood_rtps.ENTITYID_SEDP_BUILTIN_PUBLICATIONS_WRITER), [0, 0, 3, 0xc2])
+    assert std.bytes.eq(blood_rtps.EntityId.bytes(blood_rtps.ENTITYID_SEDP_BUILTIN_PUBLICATIONS_READER), [0, 0, 3, 0xc7])
+    assert std.bytes.eq(blood_rtps.EntityId.bytes(blood_rtps.ENTITYID_SEDP_BUILTIN_SUBSCRIPTIONS_WRITER), [0, 0, 4, 0xc2])
+    assert std.bytes.eq(blood_rtps.EntityId.bytes(blood_rtps.ENTITYID_SEDP_BUILTIN_SUBSCRIPTIONS_READER), [0, 0, 4, 0xc7])
+    assert std.bytes.eq(blood_rtps.EntityId.bytes(blood_rtps.ENTITYID_SPDP_BUILTIN_PARTICIPANT_WRITER), [0, 1, 0, 0xc2])
+    assert std.bytes.eq(blood_rtps.EntityId.bytes(blood_rtps.ENTITYID_SPDP_BUILTIN_PARTICIPANT_READER), [0, 1, 0, 0xc7])
+    assert std.bytes.eq(blood_rtps.EntityId.bytes(blood_rtps.ENTITYID_P2P_BUILTIN_PARTICIPANT_MESSAGE_WRITER), [0, 2, 0, 0xc2])
+    assert std.bytes.eq(blood_rtps.EntityId.bytes(blood_rtps.ENTITYID_P2P_BUILTIN_PARTICIPANT_MESSAGE_READER), [0, 2, 0, 0xc7])
+    // Table 9.1 kinds
+    assert blood_rtps.USER_WRITER_WITH_KEY == 0x02 && blood_rtps.USER_WRITER_NO_KEY == 0x03
+    assert blood_rtps.USER_READER_NO_KEY == 0x04 && blood_rtps.USER_READER_WITH_KEY == 0x07
+    assert blood_rtps.BUILTIN_PARTICIPANT == 0xc1 && blood_rtps.BUILTIN_WRITER_WITH_KEY == 0xc2
+    assert blood_rtps.BUILTIN_WRITER_NO_KEY == 0xc3 && blood_rtps.BUILTIN_READER_NO_KEY == 0xc4
+    assert blood_rtps.BUILTIN_READER_WITH_KEY == 0xc7
+    // user entities: key 0x00, then the index big-endian
+    let w = blood_rtps.EntityId.user(257, blood_rtps.USER_WRITER_NO_KEY)
+    assert std.bytes.eq(blood_rtps.EntityId.bytes(w), [0, 1, 1, 0x03])
+    assert w.user_index() == .Some(257)
+    assert !w.is_builtin()
+    assert blood_rtps.ENTITYID_SPDP_BUILTIN_PARTICIPANT_WRITER.is_builtin()
+    assert blood_rtps.ENTITYID_SPDP_BUILTIN_PARTICIPANT_WRITER.user_index() == .None
+    assert w.text() == "00010103"
+    assert blood_rtps.ENTITYID_UNKNOWN.text() == "unknown"
+    assert blood_rtps.ENTITYID_SPDP_BUILTIN_PARTICIPANT_WRITER.text() == "spdp-writer"
+    assert blood_rtps.EntityId.of([0, 1, 1, 0x03]) == w
+    assert blood_rtps.EntityId.from_octets([0, 1, 1, 0x03]) == .Some(w)
+    assert blood_rtps.EntityId.from_octets([0, 1, 1]) == .None
+}
+
+test "GUIDs split into prefix and EntityId and know their participant" {
+    let prefix = blood_rtps.GuidPrefix.of([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+    let writer = blood_rtps.Guid { prefix, entity_id: blood_rtps.EntityId.user(1, blood_rtps.USER_WRITER_NO_KEY) }
+    let octets = blood_rtps.Guid.bytes(writer)
+    assert octets.len() == 16
+    assert octets[0] == 1 && octets[11] == 12 && octets[12] == 0 && octets[15] == 0x03
+    assert blood_rtps.Guid.from_octets(octets) == .Some(writer)
+    assert writer.participant().entity_id == blood_rtps.ENTITYID_PARTICIPANT
+    assert writer.participant().prefix == prefix
+    assert writer.text() == "0102030405060708090a0b0c00000103"
+    assert blood_rtps.GuidPrefix.text(blood_rtps.GUID_PREFIX_UNKNOWN) == "000000000000000000000000"
+    assert blood_rtps.Guid.from_octets([1, 2, 3]) == .None
+    assert blood_rtps.hex_text([0xde, 0xad, 0x00, 0x10]) == "dead0010"
+}
+
+test "sequence numbers are strictly positive 64-bit values split in two halves" {
+    let one = blood_rtps.SequenceNumber.from_u64(1)
+    assert one.high == 0 && one.low == 1
+    assert one.to_u64() == .Some(1)
+    let big = blood_rtps.SequenceNumber.from_u64(8589934595)
+    assert big.high == 2 && big.low == 3
+    assert big.to_u64() == .Some(8589934595)
+    let zero = blood_rtps.SequenceNumber { high: 0, low: 0 }
+    let unknown = blood_rtps.SEQUENCE_NUMBER_UNKNOWN
+    assert unknown.high == -1 && unknown.low == 0
+    let negative = blood_rtps.SequenceNumber { high: -1, low: 5 }
+    for bad in [zero, unknown, negative] {
+        assert !bad.is_valid()
+        assert bad.to_u64() == .None
+    }
+    assert unknown.is_unknown() && !zero.is_unknown()
+    assert one.is_valid() && big.is_valid()
+    assert one.text() == "1" && unknown.text() == "?"
+}
+
+test "SequenceNumberSet: the base is the leftmost bit; members, count and contains agree" {
+    let empty = blood_rtps.SequenceNumberSet.empty()
+    assert empty.is_empty() && empty.count() == 0 && empty.num_bits() == 0
+    let s = blood_rtps.SequenceNumberSet.from_base(blood_rtps.SequenceNumber.from_u64(1))
+    match s {
+        .Some(set) => {
+            assert set.insert(blood_rtps.SequenceNumber.from_u64(1))
+            assert set.insert(blood_rtps.SequenceNumber.from_u64(32))
+            assert set.insert(blood_rtps.SequenceNumber.from_u64(33))
+            // before the base, or not a number: refused, the set is unchanged
+            assert !set.insert(blood_rtps.SequenceNumber.from_u64(0))
+            assert !set.insert(blood_rtps.SEQUENCE_NUMBER_UNKNOWN)
+            assert set.num_bits() == 33
+            let words = set.words()
+            assert words.len() == 2
+            assert words[0] == 0x80000001 && words[1] == 0x80000000
+            assert set.count() == 3
+            assert !set.is_empty()
+            assert set.contains(blood_rtps.SequenceNumber.from_u64(1))
+            assert !set.contains(blood_rtps.SequenceNumber.from_u64(2))
+            assert set.contains(blood_rtps.SequenceNumber.from_u64(32))
+            assert set.contains(blood_rtps.SequenceNumber.from_u64(33))
+            assert !set.contains(blood_rtps.SequenceNumber.from_u64(34))
+            let items = set.items()
+            assert items.len() == 3
+            assert items[0] == blood_rtps.SequenceNumber.from_u64(1)
+            assert items[1] == blood_rtps.SequenceNumber.from_u64(32)
+            assert items[2] == blood_rtps.SequenceNumber.from_u64(33)
+            // the 256-bit limit of a valid set (§ 9.4.2.5)
+            assert set.insert(blood_rtps.SequenceNumber.from_u64(256))
+            assert !set.insert(blood_rtps.SequenceNumber.from_u64(257))
+            assert set.num_bits() == 256
+            assert set.count() == 4
+        }
+        .None => assert false,
+    }
+    match blood_rtps.SequenceNumberSet.from_base(blood_rtps.SequenceNumber.from_u64(0)) {
+        .None => (),
+        .Some(_) => assert false,
+    }
+}
+
+test "ACKNACK decodes its reader, writer, bitmap and count; the base is the leftmost bit" {
+    // reader {00 00 01, 04}, writer {00 00 01, 03}, bitmapBase 1, numBits 32, one word
+    // 0x00000001 (little-endian octets 01 00 00 00): bit 31 from the left is sequence 32.
+    let ack: [u8; 32] = b"\x06\x01\x1c\x00\x00\x00\x01\x04\x00\x00\x01\x03\x00\x00\x00\x00\x01\x00\x00\x00\x20\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00"
+    let m = decode_types(with_header(ack), mut blood_rtps.ParseStats.new())?
+    assert m.submessages.len() == 1
+    match m.submessages[0] {
+        .AckNack { reader_id, writer_id, reader_sn_state, count, is_final } => {
+            assert reader_id == blood_rtps.EntityId.of([0, 0, 1, 0x04])
+            assert writer_id == blood_rtps.EntityId.of([0, 0, 1, 0x03])
+            assert reader_sn_state.base() == blood_rtps.SequenceNumber.from_u64(1)
+            assert reader_sn_state.num_bits() == 32
+            assert reader_sn_state.contains(blood_rtps.SequenceNumber.from_u64(32))
+            assert !reader_sn_state.contains(blood_rtps.SequenceNumber.from_u64(1))
+            assert count == 2 && !is_final
+        }
+        _ => assert false,
+    }
+    // the same word with the leftmost bit set names the base itself; Final flag set
+    let leftmost: [u8; 32] = b"\x06\x03\x1c\x00\x00\x00\x01\x04\x00\x00\x01\x03\x00\x00\x00\x00\x01\x00\x00\x00\x20\x00\x00\x00\x00\x00\x00\x80\x02\x00\x00\x00"
+    let m2 = decode_types(with_header(leftmost), mut blood_rtps.ParseStats.new())?
+    match m2.submessages[0] {
+        .AckNack { reader_sn_state, is_final, .. } => {
+            assert reader_sn_state.contains(blood_rtps.SequenceNumber.from_u64(1))
+            assert !reader_sn_state.contains(blood_rtps.SequenceNumber.from_u64(32))
+            assert is_final
+        }
+        _ => assert false,
+    }
+    // a bitmap that does not fit: numBits 256 but no words after it
+    let bad: [u8; 24] = b"\x06\x01\x14\x00\x00\x00\x01\x04\x00\x00\x01\x03\x00\x00\x00\x00\x01\x00\x00\x00\x00\x01\x00\x00"
+    let stats = blood_rtps.ParseStats.new()
+    let m3 = decode_types(with_header(bad), mut stats)?
+    assert stats.invalid_submessages == 1
+    match m3.submessages[0] {
+        .Invalid { error, .. } => assert error is .InvalidBitmap { at: 32 },
+        _ => assert false,
+    }
+}
+
+test "locators: an IPv4 address lives in the last four octets; INFO_REPLY carries two lists" {
+    let l = blood_rtps.Locator.udp4(127, 0, 0, 1, 7411)
+    assert l.kind == 1 && l.port == 7411
+    assert l.address[0] == 0 && l.address[11] == 0
+    assert l.address[12] == 127 && l.address[13] == 0 && l.address[14] == 0 && l.address[15] == 1
+    assert l.is_valid()
+    match l.socket_addr() {
+        .Some(a) => assert a.text() == "127.0.0.1:7411",
+        .None => assert false,
+    }
+    assert l.text() == "udp/127.0.0.1:7411"
+    let bad = blood_rtps.Locator.invalid()
+    assert !bad.is_valid() && bad.socket_addr() == .None
+    assert blood_rtps.Locator.udp4(127, 0, 0, 1, 0).socket_addr() == .None
+    // INFO_REPLY with the MulticastFlag: unicast list (count + 24) then multicast list.
+    // Ports 7411 (0x1cf3) and 16661 (0x4115) in little-endian octets.
+    let reply: [u8; 60] = b"\x0f\x03\x38\x00\x01\x00\x00\x00\x01\x00\x00\x00\xf3\x1c\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x7f\x00\x00\x01\x01\x00\x00\x00\x01\x00\x00\x00\x15\x41\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xef\xff\x00\x01"
+    let m = decode_types(with_header(reply), mut blood_rtps.ParseStats.new())?
+    match m.submessages[0] {
+        .InfoReply { unicast, multicast } => {
+            assert unicast.len() == 1 && multicast.len() == 1
+            assert unicast[0].text() == "udp/127.0.0.1:7411"
+            assert multicast[0].text() == "udp/239.255.0.1:16661"
+        }
+        _ => assert false,
+    }
+    // a count that runs past the end of the submessage
+    let too_many: [u8; 16] = b"\x0f\x01\x08\x00\x02\x00\x00\x00\x01\x00\x00\x00\xcb\x1d\x00\x00"
+    let stats = blood_rtps.ParseStats.new()
+    let m2 = decode_types(with_header(too_many), mut stats)?
+    match m2.submessages[0] {
+        .Invalid { error, .. } => assert error is .InvalidLocatorList { at: 24 },
+        _ => assert false,
+    }
+}
+
+test "times split a nanosecond count into seconds and a 2^-32 fraction" {
+    // 100.25 seconds
+    let t = blood_rtps.Time.from_unix_nanos(100250000000)
+    assert t.seconds == 100 && t.fraction == 0x40000000
+    assert blood_rtps.Time.to_unix_nanos(t) == 100250000000
+    let neg = blood_rtps.Time.from_unix_nanos(-1500000000)
+    assert neg.seconds == -2 && neg.fraction == 0x80000000
+    assert blood_rtps.Time.to_unix_nanos(neg) == -1500000000
+    assert blood_rtps.Time.to_unix_nanos(blood_rtps.TIME_ZERO) == 0
+    assert blood_rtps.TIME_INVALID.seconds == -1 && blood_rtps.TIME_INVALID.fraction == 0xffffffff
+    assert blood_rtps.TIME_INFINITE.seconds == 2147483647
+}
+
+test "well-known ports: PB 7400, DG 250, PG 2, d0 0, d1 10, d2 1, d3 11" {
+    let m = blood_rtps.DEFAULT_PORT_MAPPING
+    assert m.pb == 7400 && m.dg == 250 && m.pg == 2
+    assert m.d0 == 0 && m.d1 == 10 && m.d2 == 1 && m.d3 == 11
+    assert blood_rtps.PortMapping.spdp_multicast_port(m, 0)? == 7400
+    assert blood_rtps.PortMapping.spdp_unicast_port(m, 0, 0)? == 7410
+    assert blood_rtps.PortMapping.user_multicast_port(m, 0)? == 7401
+    assert blood_rtps.PortMapping.user_unicast_port(m, 0, 0)? == 7411
+    // the lab domain
+    assert blood_rtps.PortMapping.spdp_multicast_port(m, 37)? == 16650
+    assert blood_rtps.PortMapping.spdp_unicast_port(m, 37, 0)? == 16660
+    assert blood_rtps.PortMapping.user_multicast_port(m, 37)? == 16651
+    assert blood_rtps.PortMapping.user_unicast_port(m, 37, 0)? == 16661
+    // the participant id moves the unicast ports by two
+    assert blood_rtps.PortMapping.spdp_unicast_port(m, 37, 3)? == 16666
+    assert blood_rtps.PortMapping.user_unicast_port(m, 37, 3)? == 16667
+    // "about 230 domains with up to 120 participants per node"
+    assert blood_rtps.PortMapping.user_unicast_port(m, 230, 119)? == 65149
+    let outcome: Result<u16, blood_rtps.Error> = try blood_rtps.PortMapping.spdp_multicast_port(m, 233)
+    match outcome {
+        .Err(e) => assert e is .PortOutOfRange { port: 65650 },
+        .Ok(_) => assert false,
+    }
+    let spdp = blood_rtps.PortMapping.spdp_multicast_locator(m, 37)?
+    assert spdp.kind == 1 && spdp.port == 16650
+    assert spdp.address[12] == 239 && spdp.address[13] == 255 && spdp.address[14] == 0 && spdp.address[15] == 1
+    assert spdp.text() == "udp/239.255.0.1:16650"
+    assert std.bytes.eq(blood_rtps.SPDP_MULTICAST_OCTETS, [239, 255, 0, 1])
+}
+
+test "a set built at random travels through a GAP and back with the same members" (seed: u64, mut t: std.Tape) {
+    let base = 1 + t.pick(1000)
+    let s = blood_rtps.SequenceNumberSet.from_base(blood_rtps.SequenceNumber.from_u64(base))
+    match s {
+        .Some(set) => {
+            let expected: Vec<u64> = Vec.new<u64>()
+            let round: u64 = 0
+            while round < 40 {
+                let n = base + t.pick(256)
+                if set.insert(blood_rtps.SequenceNumber.from_u64(n)) {
+                    expected.push(n)
+                }
+                round += 1
+            }
+            let m = blood_rtps.Message.new(blood_rtps.MessageHeader {
+                version: blood_rtps.PROTOCOL_VERSION,
+                vendor_id: blood_rtps.VENDORID_UNKNOWN,
+                guid_prefix: blood_rtps.GUID_PREFIX_UNKNOWN,
+            })
+            m.push(blood_rtps.Submessage.Gap {
+                reader_id: blood_rtps.ENTITYID_UNKNOWN,
+                writer_id: blood_rtps.ENTITYID_PARTICIPANT,
+                gap_start: blood_rtps.SequenceNumber.from_u64(base),
+                gap_list: set,
+            })
+            let reps: [blood_rtps.Endianness; 2] = [blood_rtps.Endianness.LittleEndian, blood_rtps.Endianness.BigEndian]
+            for rep in reps {
+                let bytes = blood_rtps.encode(m, rep)?
+                let back = decode_types(bytes, mut blood_rtps.ParseStats.new())?
+                match back.submessages[0] {
+                    .Gap { gap_list, .. } => {
+                        assert gap_list.count() == expected.len()
+                        for n in expected {
+                            assert gap_list.contains(blood_rtps.SequenceNumber.from_u64(n))
+                        }
+                    }
+                    _ => assert false,
+                }
+            }
+        }
+        .None => assert false,
+    }
+}

@@ -1,5 +1,43 @@
 namespace blood_rtps_examples
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(blood_rtps.greet())?
+// Encodes one DATA message carrying the 20-byte sample of the master prompt, prints it as
+// hex, then decodes it back.
+
+fn spaced(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes {
+        out.push(blood_rtps.hex_text([b]))
+        out.push_byte(' ')
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, blood_rtps.Error } {
+    let cdr: [u8; 20] = b"\x00\x01\x00\x00\x07\x00\x00\x00\x46\x00\x00\x00\x04\x00\x00\x00abc\x00"
+    let prefix = blood_rtps.GuidPrefix.from_octets([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+    match prefix {
+        .Some(p) => {
+            let m = blood_rtps.Message.new(blood_rtps.MessageHeader {
+                version: blood_rtps.PROTOCOL_VERSION,
+                vendor_id: blood_rtps.VENDORID_UNKNOWN,
+                guid_prefix: p,
+            })
+            m.push(blood_rtps.Submessage.Data {
+                reader_id: blood_rtps.ENTITYID_UNKNOWN,
+                writer_id: blood_rtps.EntityId { key: [0, 0, 1], kind: blood_rtps.USER_WRITER_NO_KEY },
+                writer_sn: blood_rtps.SequenceNumber.from_u64(1),
+                inline_qos: [],
+                payload: blood_rtps.SerializedPayload.new(cdr),
+                payload_is_key: false,
+            })
+            let bytes = blood_rtps.encode(m, .LittleEndian)?
+            std.sys.Stdio.write_out("${spaced(bytes)}\n")?
+            let stats = blood_rtps.ParseStats.new()
+            let back = blood_rtps.decode(bytes, mut stats)?
+            std.sys.Stdio.write_out(blood_rtps.Message.text(back))?
+            let port = blood_rtps.PortMapping.spdp_multicast_locator(blood_rtps.DEFAULT_PORT_MAPPING, 37)?
+            std.sys.Stdio.write_out("domain 37 spdp ${blood_rtps.Locator.text(port)}\n")?
+        },
+        .None => std.sys.Stdio.write_out("bad prefix\n")?,
+    }
 }

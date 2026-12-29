@@ -1,0 +1,549 @@
+namespace blood_rtps
+
+// RTPS Message over the UDP PSM (RTPS 2.5 § 9.4): a 20-octet header followed by submessages,
+// each starting on a four-octet boundary. Decoding never reads past a submessage, never loops
+// and keeps what it could not interpret instead of dropping the rest of the message.
+
+/// Submessage ids of version 2.5 (§ 9.4.5.1). 0x80..0xff are vendor-specific and
+/// 0x30..0x3f are reserved for DDS-Security.
+pub const SM_HE: u8 = 0x00
+pub const SM_PAD: u8 = 0x01
+pub const SM_ACKNACK: u8 = 0x06
+pub const SM_HEARTBEAT: u8 = 0x07
+pub const SM_GAP: u8 = 0x08
+pub const SM_INFO_TS: u8 = 0x09
+pub const SM_INFO_SRC: u8 = 0x0c
+pub const SM_INFO_REPLY_IP4: u8 = 0x0d
+pub const SM_INFO_DST: u8 = 0x0e
+pub const SM_INFO_REPLY: u8 = 0x0f
+pub const SM_NACK_FRAG: u8 = 0x12
+pub const SM_HEARTBEAT_FRAG: u8 = 0x13
+pub const SM_DATA: u8 = 0x15
+pub const SM_DATA_FRAG: u8 = 0x16
+
+/// Octets of the RTPS header that open every message (§ 9.4.4).
+pub const HEADER_BYTES: u64 = 20
+
+/// Flag bits of the submessage header.
+pub const FLAG_E: u8 = 0x01
+/// DATA: an inline QoS ParameterList follows the sequence number.
+pub const FLAG_Q: u8 = 0x02
+/// DATA: the payload is a serialized data value.
+pub const FLAG_D: u8 = 0x04
+/// DATA: the payload is a serialized key value.
+pub const FLAG_K: u8 = 0x08
+/// DATA: the payload does not use the standard representation.
+pub const FLAG_N: u8 = 0x10
+/// HEARTBEAT and ACKNACK: no response required. GAP: a filtered count follows.
+pub const FLAG_F: u8 = 0x02
+/// HEARTBEAT: refresh the writer's manual liveliness.
+pub const FLAG_L: u8 = 0x04
+/// INFO_TS: the timestamp is invalid.
+pub const FLAG_I: u8 = 0x02
+/// INFO_REPLY: a multicast locator list follows the unicast one.
+pub const FLAG_M: u8 = 0x02
+
+/// The kind in words, for logs.
+pub fn submessage_name(id: u8) -> str {
+    if id == SM_HE { return "HE" }
+    if id == SM_PAD { return "PAD" }
+    if id == SM_ACKNACK { return "ACKNACK" }
+    if id == SM_HEARTBEAT { return "HEARTBEAT" }
+    if id == SM_GAP { return "GAP" }
+    if id == SM_INFO_TS { return "INFO_TS" }
+    if id == SM_INFO_SRC { return "INFO_SRC" }
+    if id == SM_INFO_REPLY_IP4 { return "INFO_REPLY_IP4" }
+    if id == SM_INFO_DST { return "INFO_DST" }
+    if id == SM_INFO_REPLY { return "INFO_REPLY" }
+    if id == SM_NACK_FRAG { return "NACK_FRAG" }
+    if id == SM_HEARTBEAT_FRAG { return "HEARTBEAT_FRAG" }
+    if id == SM_DATA { return "DATA" }
+    if id == SM_DATA_FRAG { return "DATA_FRAG" }
+    if id >= 0x80 { return "vendor" }
+    "?"
+}
+
+/// True when `decode` reads this kind's content. Others are kept as `Unknown`.
+pub fn submessage_decoded(id: u8) -> bool {
+    id == SM_PAD
+        || id == SM_ACKNACK
+        || id == SM_HEARTBEAT
+        || id == SM_GAP
+        || id == SM_INFO_TS
+        || id == SM_INFO_SRC
+        || id == SM_INFO_DST
+        || id == SM_INFO_REPLY
+        || id == SM_DATA
+}
+
+/// SerializedPayload (§ 9.4.2.12, § 10.2): four octets of encapsulation header, then the
+/// bytes in that representation. Opaque here; the DDS layer decodes them with the CDR
+/// package. `bytes` borrows the datagram it was decoded from.
+@derive(Copy)
+pub struct SerializedPayload {
+    pub bytes: [u8]
+}
+
+/// A payload from at least the four octets of its encapsulation header.
+pub fn SerializedPayload.new(bytes: [u8]) -> Option<SerializedPayload> {
+    if bytes.len() < 4 {
+        return .None
+    }
+    .Some(SerializedPayload { bytes })
+}
+
+/// The representation identifier and options (§ 10.2): `00 01 xx xx` is CDR_LE.
+pub fn SerializedPayload.encapsulation(p: SerializedPayload) -> [u8; 4] {
+    let b = p.bytes
+    [b[0], b[1], b[2], b[3]]
+}
+
+/// The bytes after the encapsulation header.
+pub fn SerializedPayload.data(p: SerializedPayload) -> [u8] {
+    p.bytes[4..]
+}
+
+pub fn SerializedPayload.len(p: SerializedPayload) -> u64 {
+    p.bytes.len()
+}
+
+/// One submessage. Values that borrow the datagram (payloads, parameter values, raw bodies)
+/// keep it alive.
+pub enum Submessage {
+    /// PAD: `length` octets of padding.
+    Pad { length: u64 }
+    InfoSource { version: ProtocolVersion, vendor_id: VendorId, guid_prefix: GuidPrefix }
+    InfoDestination { guid_prefix: GuidPrefix }
+    /// INFO_TS; `timestamp` is None when the InvalidateFlag is set.
+    InfoTimestamp { timestamp: Option<Time> }
+    InfoReply { unicast: Vec<Locator>, multicast: Vec<Locator> }
+    /// DATA. `payload` is None for a data-less DATA (a heartbeat in disguise); with a payload,
+    /// `payload_is_key` tells a key value (K) from a data value (D).
+    Data { reader_id: EntityId, writer_id: EntityId, writer_sn: SequenceNumber, inline_qos: Vec<Parameter>, payload: Option<SerializedPayload>, payload_is_key: bool }
+    Heartbeat { reader_id: EntityId, writer_id: EntityId, first_sn: SequenceNumber, last_sn: SequenceNumber, count: u32, is_final: bool, liveliness: bool }
+    AckNack { reader_id: EntityId, writer_id: EntityId, reader_sn_state: SequenceNumberSet, count: u32, is_final: bool }
+    Gap { reader_id: EntityId, writer_id: EntityId, gap_start: SequenceNumber, gap_list: SequenceNumberSet }
+    /// A kind this version does not decode: vendor-specific, reserved, or a later minor version.
+    Unknown { id: u8, flags: u8, body: [u8] }
+    /// A known kind whose content violates the protocol. `error` says how; never delivered as data.
+    Invalid { id: u8, flags: u8, body: [u8], error: Error }
+}
+
+/// The 20-octet header.
+@derive(Copy, Eq)
+pub struct MessageHeader {
+    pub version: ProtocolVersion
+    pub vendor_id: VendorId
+    pub guid_prefix: GuidPrefix
+}
+
+/// A decoded or outgoing message.
+pub struct Message {
+    pub header: MessageHeader
+    pub submessages: Vec<Submessage>
+}
+
+/// An empty message with the given header.
+pub fn Message.new(header: MessageHeader) -> Message {
+    Message { header, submessages: [] }
+}
+
+pub fn Message.push(mut m: Message, move sub: Submessage) {
+    m.submessages.push(sub)
+}
+
+/// One line per submessage, for logs.
+pub fn Message.text(m: Message) -> str {
+    let v = m.header.version
+    let vb = m.header.vendor_id.bytes
+    let s = "rtps ${v.major}.${v.minor} vendor ${vb[0]} ${vb[1]} prefix ${GuidPrefix.text(m.header.guid_prefix)}\n"
+    for sub in m.submessages {
+        s.push("  ${Submessage.text(sub)}\n")
+    }
+    s
+}
+
+pub fn Submessage.text(s: Submessage) -> str {
+    match s {
+        .Pad { length } => "pad $length",
+        .InfoSource { version, vendor_id, guid_prefix } => {
+            let vb = vendor_id.bytes
+            "info-src ${version.major}.${version.minor} vendor ${vb[0]} ${vb[1]} prefix ${GuidPrefix.text(guid_prefix)}"
+        },
+        .InfoDestination { guid_prefix } => "info-dst ${GuidPrefix.text(guid_prefix)}",
+        .InfoTimestamp { timestamp } => match timestamp {
+            .Some(t) => "info-ts ${t.seconds}.${t.fraction}",
+            .None => "info-ts invalid",
+        },
+        .InfoReply { unicast, multicast } => "info-reply ${unicast.len()} unicast ${multicast.len()} multicast",
+        .Data { reader_id, writer_id, writer_sn, inline_qos, payload, payload_is_key } => {
+            let kind = if payload_is_key { "key" } else { "data" }
+            let n = match payload {
+                .Some(p) => p.len(),
+                .None => 0,
+            }
+            "data ${EntityId.text(writer_id)} sn ${SequenceNumber.text(writer_sn)} -> ${EntityId.text(reader_id)} qos ${inline_qos.len()} $kind $n"
+        },
+        .Heartbeat { reader_id, writer_id, first_sn, last_sn, count, is_final, liveliness } => "heartbeat ${EntityId.text(writer_id)} ${SequenceNumber.text(first_sn)}..${SequenceNumber.text(last_sn)} -> ${EntityId.text(reader_id)} count $count final $is_final live $liveliness",
+        .AckNack { reader_id, writer_id, reader_sn_state, count, is_final } => "acknack ${EntityId.text(reader_id)} -> ${EntityId.text(writer_id)} base ${SequenceNumber.text(reader_sn_state.base())} bits ${reader_sn_state.num_bits()} count $count final $is_final",
+        .Gap { reader_id, writer_id, gap_start, gap_list } => "gap ${EntityId.text(writer_id)} from ${SequenceNumber.text(gap_start)} -> ${EntityId.text(reader_id)} base ${SequenceNumber.text(gap_list.base())} bits ${gap_list.num_bits()}",
+        .Unknown { id, flags, body } => "unknown ${submessage_name(id)} id $id flags $flags len ${body.len()}",
+        .Invalid { id, flags, body, error } => "invalid ${submessage_name(id)} id $id flags $flags len ${body.len()} error $error",
+    }
+}
+
+/// Decodes one RTPS message, a whole UDP datagram. The result borrows `data`. A malformed
+/// datagram fails and is counted in `stats`; a submessage that is unknown or invalid is kept
+/// as such and counted, and the rest of the message is still decoded.
+pub fn decode(data: [u8], mut stats: ParseStats) -> Message fails { Error } {
+    let outcome: Result<Message, Error> = try { decode_message(data, mut stats)? }
+    match outcome {
+        .Ok(m) => m,
+        .Err(e) => {
+            stats.malformed += 1
+            fail e
+        },
+    }
+}
+
+/// Encodes a message in the given byte order. Every submessage but the last is padded to a
+/// four-octet boundary; only PAD and INFO_TS may leave a zero length.
+pub fn encode(msg: Message, rep: Endianness) -> Vec<u8> fails { Error } {
+    let little = rep.is_little()
+    let out: Vec<u8> = Vec.with_capacity<u8>(1024)
+    out.push_bytes(b"RTPS")
+    let v = msg.header.version
+    out.push_byte(v.major)
+    out.push_byte(v.minor)
+    push_vendor(mut out, msg.header.vendor_id)
+    push_prefix(mut out, msg.header.guid_prefix)
+    let n = msg.submessages.len()
+    for i in 0..n {
+        encode_submessage(mut out, msg.submessages[i], little, i + 1 == n)?
+    }
+    out
+}
+
+priv fn read_header(mut c: Cursor) -> MessageHeader fails { Error } {
+    let magic = read_bytes(mut c, 4)?
+    if magic[0] != 'R' || magic[1] != 'T' || magic[2] != 'P' || magic[3] != 'S' {
+        fail Error.BadMagic { at: 0 }
+    }
+    let major = read_u8(mut c)?
+    let minor = read_u8(mut c)?
+    if major != PROTOCOL_VERSION.major {
+        fail Error.UnsupportedVersion { at: 4, major, minor }
+    }
+    let vendor_id = read_vendor(mut c)?
+    let guid_prefix = read_prefix(mut c)?
+    MessageHeader { version: ProtocolVersion { major, minor }, vendor_id, guid_prefix }
+}
+
+priv fn decode_message(data: [u8], mut stats: ParseStats) -> Message fails { Error } {
+    let c = cursor_new(data)
+    let header = read_header(mut c)?
+    let m = Message.new(header)
+    while cur_pos(c) < data.len() {
+        let at = cur_pos(c)
+        // Each header is read with the whole datagram as its limit; only the content of a
+        // submessage is bounded by its own end.
+        cur_limit(mut c, cur_little(c), data.len())
+        need(c, 4)?
+        let id = read_u8(mut c)?
+        let flags = read_u8(mut c)?
+        let little = (flags & FLAG_E) != 0
+        // octetsToNextHeader follows the submessage's own byte order.
+        cur_limit(mut c, little, data.len())
+        let otnh = read_u16(mut c)?.to_u64()
+        let content_at = cur_pos(c)
+        let available = data.len() - content_at
+        // Zero length: PAD and INFO_TS have no content; any other kind is the last
+        // submessage and extends to the end of the message (§ 9.4.5.1).
+        let content_len = if otnh > 0 {
+            otnh
+        } else if id == SM_PAD || id == SM_INFO_TS {
+            0
+        } else {
+            available
+        }
+        if content_len > available {
+            fail Error.SubmessageOverrun { at: content_at, needed: content_len, available }
+        }
+        let content_end = content_at + content_len
+        cur_limit(mut c, little, content_end)
+        let sub = decode_submessage(mut c, data, at, id, flags, content_len, mut stats)
+        m.submessages.push(sub)
+        // The cursor always advances: content_end is at least the end of the four header octets.
+        cur_seek(mut c, content_end)
+    }
+    m
+}
+
+priv fn decode_submessage(mut c: Cursor, data: [u8], at: u64, id: u8, flags: u8, len: u64, mut stats: ParseStats) -> Submessage {
+    // Every slice kept below is cut from `data`, never from the cursor.
+    let body: [u8] = data[at + 4 .. at + 4 + len]
+    if !submessage_decoded(id) {
+        stats.unknown_submessages += 1
+        return Submessage.Unknown { id, flags, body }
+    }
+    let outcome: Result<Submessage, Error> = try { decode_body(mut c, data, at, id, flags, len, mut stats)? }
+    match outcome {
+        .Ok(sub) => sub,
+        .Err(e) => {
+            stats.invalid_submessages += 1
+            let error = match e {
+                .Truncated { needed, .. } => Error.SubmessageTooShort { at, id, needed, available: len },
+                _ => e,
+            }
+            Submessage.Invalid { id, flags, body, error }
+        },
+    }
+}
+
+priv fn decode_body(mut c: Cursor, data: [u8], at: u64, id: u8, flags: u8, len: u64, mut stats: ParseStats) -> Submessage fails { Error } {
+    // Fixed-size bodies are checked whole before being read, so a short one reports the size
+    // its kind needs rather than the last field that happened to be cut.
+    if id == SM_INFO_SRC {
+        need(c, 20)?
+    }
+    if id == SM_INFO_DST {
+        need(c, 12)?
+    }
+    if id == SM_INFO_TS && (flags & FLAG_I) == 0 {
+        need(c, 8)?
+    }
+    if id == SM_HEARTBEAT {
+        need(c, 28)?
+    }
+    if id == SM_DATA {
+        need(c, 20)?
+    }
+    if id == SM_PAD {
+        return Submessage.Pad { length: len }
+    }
+    if id == SM_INFO_SRC {
+        // unused long, then version, vendor and prefix (§ 9.4.5.11)
+        cur_skip(mut c, 4)?
+        let major = read_u8(mut c)?
+        let minor = read_u8(mut c)?
+        let vendor_id = read_vendor(mut c)?
+        let guid_prefix = read_prefix(mut c)?
+        return Submessage.InfoSource { version: ProtocolVersion { major, minor }, vendor_id, guid_prefix }
+    }
+    if id == SM_INFO_DST {
+        let guid_prefix = read_prefix(mut c)?
+        return Submessage.InfoDestination { guid_prefix }
+    }
+    if id == SM_INFO_TS {
+        if (flags & FLAG_I) != 0 {
+            return Submessage.InfoTimestamp { timestamp: .None }
+        }
+        let timestamp = read_time(mut c)?
+        return Submessage.InfoTimestamp { timestamp: .Some(timestamp) }
+    }
+    if id == SM_INFO_REPLY {
+        let unicast = read_locators(mut c)?
+        let multicast = if (flags & FLAG_M) != 0 { read_locators(mut c)? } else { Vec.new<Locator>() }
+        return Submessage.InfoReply { unicast, multicast }
+    }
+    if id == SM_HEARTBEAT {
+        let reader_id = read_entity(mut c)?
+        let writer_id = read_entity(mut c)?
+        let first_sn = read_sn(mut c)?
+        let last_sn = read_sn(mut c)?
+        let count = read_u32(mut c)?
+        return Submessage.Heartbeat { reader_id, writer_id, first_sn, last_sn, count, is_final: (flags & FLAG_F) != 0, liveliness: (flags & FLAG_L) != 0 }
+    }
+    if id == SM_ACKNACK {
+        let reader_id = read_entity(mut c)?
+        let writer_id = read_entity(mut c)?
+        let reader_sn_state = read_snset(mut c)?
+        let count = read_u32(mut c)?
+        return Submessage.AckNack { reader_id, writer_id, reader_sn_state, count, is_final: (flags & FLAG_F) != 0 }
+    }
+    if id == SM_GAP {
+        let reader_id = read_entity(mut c)?
+        let writer_id = read_entity(mut c)?
+        let gap_start = read_sn(mut c)?
+        let gap_list = read_snset(mut c)?
+        return Submessage.Gap { reader_id, writer_id, gap_start, gap_list }
+    }
+    // DATA (§ 9.4.5.4): flags |X|X|X|N|K|D|Q|E|
+    let data_flag = (flags & FLAG_D) != 0
+    let key_flag = (flags & FLAG_K) != 0
+    if data_flag && key_flag {
+        fail Error.IncompatibleFlags { at, id, flags }
+    }
+    let extra_flags = read_u16(mut c)?
+    if extra_flags != 0 {
+        fail Error.IncompatibleFlags { at, id, flags }
+    }
+    // octetsToInlineQos: every implementation writes 16 (counted from the readerId), as does
+    // the § 5.2 vector; 20 is the offset counted from the start of the content. Both place
+    // the list at the same position, so both are accepted.
+    let inline_offset = read_u16(mut c)?
+    if inline_offset != 16 && inline_offset != 20 {
+        fail Error.BadInlineQosOffset { at: at + 6, value: inline_offset }
+    }
+    let reader_id = read_entity(mut c)?
+    let writer_id = read_entity(mut c)?
+    let writer_sn = read_sn(mut c)?
+    if !writer_sn.is_valid() {
+        fail Error.InvalidSequenceNumber { at: at + 12 }
+    }
+    let inline_qos = if (flags & FLAG_Q) != 0 { decode_parameters(mut c, data, mut stats)? } else { Vec.new<Parameter>() }
+    let payload = if data_flag || key_flag {
+        let n = cur_left(c)
+        if n < 4 {
+            fail Error.InvalidPayload { at: cur_pos(c), len: n }
+        }
+        SerializedPayload.new(take_from(mut c, data, cur_left(c))?)
+    } else {
+        Option<SerializedPayload>.None
+    }
+    Submessage.Data { reader_id, writer_id, writer_sn, inline_qos, payload, payload_is_key: key_flag }
+}
+
+priv fn encode_submessage(mut out: Vec<u8>, sub: Submessage, little: bool, last: bool) fails { Error } {
+    let header_at = out.len()
+    let (id, flags) = header_of(sub, little)
+    // octetsToNextHeader follows the byte order the flags announce, which for a kept Unknown
+    // or Invalid submessage may differ from the one used for the rest of the message.
+    let sub_little = (flags & FLAG_E) != 0
+    out.push_byte(id)
+    out.push_byte(flags)
+    push_u16(mut out, sub_little, 0)
+    let content_at = out.len()
+    write_content(mut out, sub, little)?
+    // Submessages start on a four-octet boundary (§ 9.4.1); after the last one nothing follows.
+    if !last {
+        while (out.len() - content_at) % 4 != 0 {
+            out.push_byte(0)
+        }
+    }
+    let len = out.len() - content_at
+    if len == 0 && id != SM_PAD && id != SM_INFO_TS {
+        fail Error.EmptySubmessage { id }
+    }
+    if len > 65535 {
+        fail Error.SubmessageTooLarge { id, len }
+    }
+    if sub_little {
+        out.put_u16_le(header_at + 2, len.to_u16())
+    } else {
+        out.put_u16_be(header_at + 2, len.to_u16())
+    }
+}
+
+priv fn header_of(sub: Submessage, little: bool) -> (u8, u8) {
+    let e = if little { FLAG_E } else { 0 }
+    match sub {
+        .Pad { .. } => (SM_PAD, e),
+        .InfoSource { .. } => (SM_INFO_SRC, e),
+        .InfoDestination { .. } => (SM_INFO_DST, e),
+        .InfoTimestamp { timestamp } => {
+            let i = match timestamp {
+                .Some(_) => 0,
+                .None => FLAG_I,
+            }
+            (SM_INFO_TS, e | i)
+        },
+        .InfoReply { multicast, .. } => {
+            let m = if multicast.len() > 0 { FLAG_M } else { 0 }
+            (SM_INFO_REPLY, e | m)
+        },
+        .Data { inline_qos, payload, payload_is_key, .. } => {
+            let q = if inline_qos.len() > 0 { FLAG_Q } else { 0 }
+            let dk = match payload {
+                .Some(_) => if payload_is_key { FLAG_K } else { FLAG_D },
+                .None => 0,
+            }
+            (SM_DATA, e | q | dk)
+        },
+        .Heartbeat { is_final, liveliness, .. } => {
+            let f = if is_final { FLAG_F } else { 0 }
+            let l = if liveliness { FLAG_L } else { 0 }
+            (SM_HEARTBEAT, e | f | l)
+        },
+        .AckNack { is_final, .. } => {
+            let f = if is_final { FLAG_F } else { 0 }
+            (SM_ACKNACK, e | f)
+        },
+        .Gap { .. } => (SM_GAP, e),
+        .Unknown { id, flags, .. } => (id, flags),
+        .Invalid { id, flags, .. } => (id, flags),
+    }
+}
+
+priv fn write_content(mut out: Vec<u8>, sub: Submessage, little: bool) fails { Error } {
+    match sub {
+        .Pad { length } => {
+            let i: u64 = 0
+            while i < length {
+                out.push_byte(0)
+                i += 1
+            }
+        },
+        .InfoSource { version, vendor_id, guid_prefix } => {
+            push_u32(mut out, little, 0)
+            out.push_byte(version.major)
+            out.push_byte(version.minor)
+            push_vendor(mut out, vendor_id)
+            push_prefix(mut out, guid_prefix)
+        },
+        .InfoDestination { guid_prefix } => push_prefix(mut out, guid_prefix),
+        .InfoTimestamp { timestamp } => match timestamp {
+            .Some(t) => push_time(mut out, little, t),
+            .None => (),
+        },
+        .InfoReply { unicast, multicast } => {
+            push_locators(mut out, little, unicast.view_of())
+            if multicast.len() > 0 {
+                push_locators(mut out, little, multicast.view_of())
+            }
+        },
+        .Data { reader_id, writer_id, writer_sn, inline_qos, payload, .. } => {
+            if !writer_sn.is_valid() {
+                fail Error.InvalidSequenceNumber { at: out.len() }
+            }
+            push_u16(mut out, little, 0)
+            push_u16(mut out, little, 16)
+            push_entity(mut out, reader_id)
+            push_entity(mut out, writer_id)
+            push_sn(mut out, little, writer_sn)
+            if inline_qos.len() > 0 {
+                encode_parameters(mut out, little, inline_qos.view_of())?
+            }
+            match payload {
+                .Some(p) => {
+                    if p.len() < 4 {
+                        fail Error.InvalidPayload { at: out.len(), len: p.len() }
+                    }
+                    out.push_bytes(p.bytes)
+                },
+                .None => (),
+            }
+        },
+        .Heartbeat { reader_id, writer_id, first_sn, last_sn, count, .. } => {
+            push_entity(mut out, reader_id)
+            push_entity(mut out, writer_id)
+            push_sn(mut out, little, first_sn)
+            push_sn(mut out, little, last_sn)
+            push_u32(mut out, little, count)
+        },
+        .AckNack { reader_id, writer_id, reader_sn_state, count, .. } => {
+            push_entity(mut out, reader_id)
+            push_entity(mut out, writer_id)
+            push_snset(mut out, little, reader_sn_state)?
+            push_u32(mut out, little, count)
+        },
+        .Gap { reader_id, writer_id, gap_start, gap_list } => {
+            push_entity(mut out, reader_id)
+            push_entity(mut out, writer_id)
+            push_sn(mut out, little, gap_start)
+            push_snset(mut out, little, gap_list)?
+        },
+        .Unknown { body, .. } => out.push_bytes(body),
+        .Invalid { body, .. } => out.push_bytes(body),
+    }
+}
