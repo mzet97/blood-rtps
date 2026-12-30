@@ -7,11 +7,18 @@ namespace blood_rtps
 // the submessages the adapter must send. Nothing here reads a socket or a clock; the adapter
 // calls `ReliableWriter.on_timer` when its heartbeat timer fires.
 
-/// One sample as kept in histories: the writer's sequence number and its SerializedPayload
-/// (encapsulation header included), owned.
+/// The kind of a change (§ 8.2.3), as the flags of a STATUS_INFO parameter carry them
+/// (§ 9.6.4): an alive sample, a disposed instance, an unregistered instance.
+pub const CHANGE_ALIVE: u8 = 0
+pub const CHANGE_DISPOSE: u8 = 1
+pub const CHANGE_UNREGISTER: u8 = 2
+
+/// One sample as kept in histories: the writer's sequence number, its SerializedPayload
+/// (encapsulation header included), owned, and the kind of change it is.
 pub struct Sample {
     pub sn: u64
     pub payload: Vec<u8>
+    pub kind: u8
 }
 
 /// What a transition asks the adapter to send. `reader: .None` addresses every reader
@@ -150,7 +157,7 @@ fn ReliableWriter.heartbeat(mut w: ReliableWriter, reader: Option<Guid>) -> Acti
 pub fn ReliableWriter.write(mut w: ReliableWriter, move payload: Vec<u8>) -> (u64, Vec<Action>) {
     let sn = w.last_sn + 1
     w.last_sn = sn
-    w.history.push(Sample { sn, payload })
+    w.history.push(Sample { sn, payload, kind: CHANGE_ALIVE })
     while w.history.len() > w.depth {
         w.history.drop_front(1)
     }
@@ -328,12 +335,18 @@ fn deliver_waiting(mut r: ReliableReader) {
 /// heartbeat asks again. Duplicates are dropped. Beyond MAX_PENDING above the gap nothing is
 /// kept; the gap is asked for instead.
 pub fn ReliableReader.on_data(mut r: ReliableReader, sn: u64, move payload: Vec<u8>) -> Vec<Action> {
+    ReliableReader.on_change(mut r, sn, payload, CHANGE_ALIVE)
+}
+
+/// The same, for a sample of the given kind of change: a withdrawal (dispose or unregister)
+/// travels like a sample and keeps its kind through a gap.
+pub fn ReliableReader.on_change(mut r: ReliableReader, sn: u64, move payload: Vec<u8>, kind: u8) -> Vec<Action> {
     let out: Vec<Action> = Vec.new<Action>()
     if sn == 0 || sn <= r.last_sn || r.ahead.contains(SequenceNumber.from_u64(sn)) {
         return out
     }
     if sn == r.last_sn + 1 {
-        r.ready.push(Sample { sn, payload })
+        r.ready.push(Sample { sn, payload, kind })
         r.last_sn += 1
         deliver_waiting(mut r)
         return out
@@ -341,7 +354,7 @@ pub fn ReliableReader.on_data(mut r: ReliableReader, sn: u64, move payload: Vec<
     let was_empty = r.ahead.is_empty()
     if sn - r.last_sn - 1 < SEQUENCE_NUMBER_SET_MAX_BITS.to_u64() && r.pending.len() < MAX_PENDING {
         r.ahead.insert(SequenceNumber.from_u64(sn))
-        r.pending.push(Sample { sn, payload })
+        r.pending.push(Sample { sn, payload, kind })
     }
     if was_empty {
         out.push(ask(mut r, sn))

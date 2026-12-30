@@ -305,7 +305,7 @@ test "what the history no longer holds is announced with a GAP and the reader sk
     let held = r.on_data(5, payload(5))
     assert held.len() == 1 && r.pending.len() == 1
     r.on_data(4, payload(4))
-    let (got, _) = r.take()
+    let (got, r) = r.take()
     assert is_sns(sns_of(got), [4, 5])
     // A reader that kept 1 and 3 is only told about 2.
     let some = set_from(2)
@@ -344,7 +344,7 @@ test "a gap wider than one bitmap is announced in several GAP messages" {
     apply_gap(mut r, repair[2])
     assert r.last_sn == 599
     r.on_data(600, payload(200))
-    let (got, _) = r.take()
+    let (got, r) = r.take()
     assert is_sns(sns_of(got), [600])
 }
 
@@ -433,7 +433,7 @@ test "beyond 256 numbers above a gap nothing is kept and the gap is asked for" {
     assert full.len() == 0 && r.pending.len() == 255
     r.on_data(1, payload(1))
     assert r.last_sn == 256 && r.ready.len() == 256 && r.pending.len() == 0
-    let (got, _) = r.take()
+    let (got, r) = r.take()
     assert is_sns(sns_of(got), count_to(256))
 }
 
@@ -452,7 +452,7 @@ test "a heartbeat whose firstSN is beyond the next expected makes everything bef
     assert again.len() == 1
     // Once 5 arrives, the held 6 follows it.
     r.on_data(5, payload(5))
-    let (got, _) = r.take()
+    let (got, r) = r.take()
     assert is_sns(sns_of(got), [5, 6])
 }
 
@@ -465,6 +465,20 @@ test "nothing is sent before the first sample" {
     assert sn == 1 && acts.len() == 2
     let (first, last, _) = heartbeat_state(acts[1])
     assert first == 1 && last == 1
+}
+
+test "a sample keeps the kind of its change: a withdrawal held above a gap is still a withdrawal" {
+    let r = blood_rtps.ReliableReader.new(reader_guid(2), writer_guid(1))
+    r.on_change(3, payload(3), blood_rtps.CHANGE_DISPOSE)
+    r.on_change(2, payload(2), blood_rtps.CHANGE_UNREGISTER)
+    r.on_change(1, payload(1), blood_rtps.CHANGE_ALIVE)
+    let (got, r) = r.take()
+    assert got.len() == 3
+    assert got[0].kind == blood_rtps.CHANGE_ALIVE && got[1].kind == blood_rtps.CHANGE_UNREGISTER && got[2].kind == blood_rtps.CHANGE_DISPOSE
+    // on_data is an alive sample.
+    r.on_data(4, payload(4))
+    let (more, _) = r.take()
+    assert more.len() == 1 && more[0].kind == blood_rtps.CHANGE_ALIVE && is_sample(more[0].payload, 4)
 }
 
 fn header(prefix: blood_rtps.GuidPrefix) -> blood_rtps.MessageHeader {
@@ -650,7 +664,7 @@ test "random datagram losses are repaired in order over the wire and nothing is 
         rounds += 1
     }
     assert done
-    let (got, _) = r.take()
+    let (got, r) = r.take()
     assert is_sns(sns_of(got), count_to(n))
 }
 
