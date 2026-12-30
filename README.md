@@ -7,15 +7,18 @@ no FFI. No socket access lives here: the package encodes and decodes bytes.
 
 ## Status
 
-The wire layer is implemented and tested (24 tests, including the 64-byte `DATA` datagram of
-the DDS interoperability brief decoded field by field and re-encoded byte for byte). The
-reliability state machine (history, repair, fragmentation) is planned. Pre-alpha: the API can
-change until 1.0. See [CHANGELOG.md](CHANGELOG.md).
+The wire layer is implemented and tested (the 64-byte `DATA` datagram of the DDS
+interoperability brief decoded field by field and re-encoded byte for byte), and so is the
+reliability layer as pure transitions: writer history, per-reader state, `HEARTBEAT`,
+`ACKNACK`, `GAP`, retransmission, in-order delivery above a gap — 36 tests, three of them
+seeded, one of which drives both peers over encoded datagrams with random losses.
+Fragmentation is planned. Pre-alpha: the API can change until 1.0. See
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Install
 
 ```sh
-blood pkg add github:mzet97/blood-rtps@v0.1.0 --name blood_rtps
+blood pkg add github:mzet97/blood-rtps@v0.2.0 --name blood_rtps
 blood pkg lock
 ```
 
@@ -89,10 +92,61 @@ let bytes = blood_rtps.encode(m, .LittleEndian)?
 A decoded `Message` borrows the datagram: payloads, parameter values and raw bodies are
 slices of it. Keep the buffer alive while the message is.
 
+## Reliability as pure transitions
+
+A reliable writer and a reliable reader are plain state machines: a transition consumes an
+event, updates the state in place and returns the `Action`s the adapter must send. No socket,
+no clock and no time is read here — the adapter sends the actions, calls
+`ReliableWriter.on_timer` when its heartbeat timer fires, and feeds the peer's submessages back
+in. The same transitions serve a live participant, an example and a simulator.
+
+```blood
+let w = blood_rtps.ReliableWriter.new(writer_guid, 16)   // keeps the 16 newest samples
+w.add_reader(reader_guid)
+let (sn, actions) = w.write(cdr_bytes)                   // a DATA for all, then a HEARTBEAT
+
+for i in 0..actions.len() {
+    match actions[i] {
+        .Data { sn, .. } => {
+            let bytes = w.entry(sn) ?? Vec.new<u8>()      // the history entry, a copy
+            m.push(blood_rtps.action_submessage(actions[i], bytes.view_of())?)
+        },
+        _ => m.push(blood_rtps.action_submessage(actions[i], [])?),
+    }
+}
+let datagram = blood_rtps.encode(m, .LittleEndian)?
+
+// The other side, per remote writer.
+let r = blood_rtps.ReliableReader.new(reader_guid, writer_guid)
+let answers = r.on_heartbeat(first_sn, last_sn, count)    // an ACKNACK: what it lacks, or a confirmation
+let (samples, r) = r.take()                               // delivered in order, once each
+```
+
+- `ReliableWriter.write` stores the sample (the oldest beyond the depth is dropped) and asks
+  for a `DATA` to every reader followed by a `HEARTBEAT` with the first and last numbers the
+  history holds. `on_timer` is the periodic heartbeat. `on_acknack` retransmits what the reader
+  lacks and the history still has, and precedes it with a `GAP` for what it lacks and the
+  history no longer has (257 numbers per message, several messages for a long stretch). An
+  `ACKNACK` with a count lower than the last accepted one, or from an unknown reader, changes
+  nothing.
+- `ReliableReader.on_data` delivers in order and keeps up to 256 samples received above a gap;
+  a new gap is asked for at once, once, and every `HEARTBEAT` asks again or confirms.
+  `on_heartbeat` treats a `firstSN` beyond the next expected number as "everything before it
+  is gone". `on_gap` steps over what will not come. `take` hands out the samples delivered in
+  order and empties the queue. Duplicates are dropped; nothing is delivered twice.
+- `action_submessage` turns an `Action` into the `Submessage` that carries it; the payload of
+  a `Data` action is lent by the caller.
+
+Every sample of a `DATA` that is not the last submessage must be a multiple of four octets:
+the encoder pads a submessage to the four-octet boundary, and a receiver reads the padding as
+the end of the payload. CDR samples that end on a four-octet boundary (as every sample built
+with padding to four) satisfy this.
+
 ## Not yet
 
 - `DATA_FRAG`, `HEARTBEAT_FRAG`, `NACK_FRAG` and the reassembly they belong to.
-- The behavior layer: writer history, reader proxies, heartbeat and acknack scheduling.
+- Scheduling: when to send a heartbeat, how often to ask again, and when a reader stops
+  being matched are the adapter's decisions; the transitions only answer events.
 - Vendor id: this implementation announces `VENDORID_UNKNOWN` (`00 00`) until the OMG assigns
   one; `PROTOCOL_VERSION` is announced as 2.3 and every 2.x minor version is accepted.
 

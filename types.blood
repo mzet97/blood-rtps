@@ -375,6 +375,18 @@ pub fn SequenceNumberSet.count(s: SequenceNumberSet) -> u64 {
     n
 }
 
+/// The same members in a set of its own.
+pub fn SequenceNumberSet.cloned(s: SequenceNumberSet) -> SequenceNumberSet {
+    let out = match SequenceNumberSet.from_base(s.base) {
+        .Some(b) => b,
+        .None => SequenceNumberSet.empty(),
+    }
+    for sn in s.items() {
+        out.insert(sn)
+    }
+    out
+}
+
 fn popcount32(x: u32) -> u64 {
     let v = x
     let n: u64 = 0

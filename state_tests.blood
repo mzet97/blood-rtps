@@ -1,0 +1,615 @@
+// Reliability as pure transitions (RTPS 2.5 §§ 8.3.8.2–8.3.8.6, 9.4.5.3–9.4.5.7). No socket,
+// no clock: a transition takes an event and returns the submessages to send. The same
+// transitions serve the live adapter, the examples and the simulator.
+
+fn guid(prefix_octet: u8, kind: u8) -> blood_rtps.Guid {
+    blood_rtps.Guid {
+        prefix: blood_rtps.GuidPrefix.of([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, prefix_octet]),
+        entity_id: blood_rtps.EntityId { key: [0, 0, 1], kind },
+    }
+}
+
+fn writer_guid(n: u8) -> blood_rtps.Guid {
+    guid(n, blood_rtps.USER_WRITER_NO_KEY)
+}
+
+fn reader_guid(n: u8) -> blood_rtps.Guid {
+    guid(n, blood_rtps.USER_READER_NO_KEY)
+}
+
+/// A SerializedPayload of eight octets: CDR_LE encapsulation, three spare octets and one data
+/// octet. A multiple of four, as every CDR sample must be: the encoder pads a submessage that
+/// is not the last to a four-octet boundary, and the padding would otherwise be read as payload.
+fn payload(n: u8) -> Vec<u8> {
+    [0, 1, 0, 0, 0, 0, 0, n]
+}
+
+fn bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn is_sample(v: Vec<u8>, n: u8) -> bool {
+    bytes_equal(v, payload(n))
+}
+
+fn is_payload(p: Option<Vec<u8>>, n: u8) -> bool {
+    match p {
+        .Some(v) => is_sample(v, n),
+        .None => false,
+    }
+}
+
+fn sns(items: Vec<blood_rtps.SequenceNumber>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for sn in items {
+        out.push(sn.to_u64() ?? 0)
+    }
+    out
+}
+
+fn is_sns(v: Vec<u64>, expected: Vec<u64>) -> bool {
+    if v.len() != expected.len() {
+        return false
+    }
+    for i in 0..v.len() {
+        if v[i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn is_reader(a: Option<blood_rtps.Guid>, g: blood_rtps.Guid) -> bool {
+    match a {
+        .Some(x) => x == g,
+        .None => false,
+    }
+}
+
+fn is_everyone(a: Option<blood_rtps.Guid>) -> bool {
+    match a {
+        .None => true,
+        .Some(_) => false,
+    }
+}
+
+fn assert_is_data(a: blood_rtps.Action, reader: Option<blood_rtps.Guid>, sn: u64) {
+    match a {
+        .Data { reader: r, sn: s, .. } => {
+            assert s == sn
+            assert r == reader
+        },
+        _ => assert false,
+    }
+}
+
+/// For an AckNack action: its base (the smallest missing), the numbers above it the reader
+/// does have, and its count.
+fn ack_state(a: blood_rtps.Action) -> (u64, Vec<u64>, u32) {
+    match a {
+        .AckNack { missing, count, .. } => (missing.base().to_u64() ?? 0, sns(missing.items()), count),
+        _ => {
+            assert false
+            (0, [], 0)
+        },
+    }
+}
+
+fn ack_targets(a: blood_rtps.Action) -> (blood_rtps.Guid, blood_rtps.Guid) {
+    match a {
+        .AckNack { reader, writer, .. } => (reader, writer),
+        _ => {
+            assert false
+            (reader_guid(0), writer_guid(0))
+        },
+    }
+}
+
+fn heartbeat_state(a: blood_rtps.Action) -> (u64, u64, u32) {
+    match a {
+        .Heartbeat { first_sn, last_sn, count, .. } => (first_sn, last_sn, count),
+        _ => {
+            assert false
+            (0, 0, 0)
+        },
+    }
+}
+
+/// Feeds an ACKNACK action back to the writer it addresses.
+fn accept(mut writer: blood_rtps.ReliableWriter, a: blood_rtps.Action) -> Vec<blood_rtps.Action> {
+    match a {
+        .AckNack { reader, missing, count, .. } => writer.on_acknack(reader, missing, count),
+        _ => [],
+    }
+}
+
+test "a reader that loses the first sample gets the repair after ACKNACK and HEARTBEAT" {
+    let w = blood_rtps.ReliableWriter.new(writer_guid(1), 16)
+    w.add_reader(reader_guid(2))
+    let r = blood_rtps.ReliableReader.new(reader_guid(2), writer_guid(1))
+    let (sn1, a1) = w.write(payload(1))
+    let (sn2, a2) = w.write(payload(2))
+    let (sn3, a3) = w.write(payload(3))
+    assert sn1 == 1 && sn2 == 2 && sn3 == 3
+    assert a3.len() == 2
+    assert_is_data(a3[0], Option<blood_rtps.Guid>.None, 3)
+    let (first, last, count) = heartbeat_state(a3[1])
+    assert first == 1 && last == 3 && count == 3
+
+    // Sample 1 is lost on the way; 2 and 3 arrive.
+    let after2 = r.on_data(2, payload(2))
+    assert after2.len() == 1
+    let after3 = r.on_data(3, payload(3))
+    assert after3.len() == 0
+    assert r.ready.len() == 0 && r.pending.len() == 2
+
+    // The reader asks at once for the one it lacks: base 1, and it has 2.
+    let (base, have, count) = ack_state(after2[0])
+    assert base == 1 && is_sns(have, [2]) && count == 1
+    let (reader, writer) = ack_targets(after2[0])
+    assert reader == reader_guid(2) && writer == writer_guid(1)
+
+    // The writer repairs what lacked when the reader asked: 1 and 3 (the reader had 2), and
+    // only to that reader.
+    let repair = accept(mut w, after2[0])
+    assert repair.len() == 2
+    assert_is_data(repair[0], .Some(reader_guid(2)), 1)
+    assert_is_data(repair[1], .Some(reader_guid(2)), 3)
+    assert is_payload(w.entry(1), 1)
+
+    // The periodic heartbeat reaches the reader, which answers with what it still lacks.
+    let beat = w.on_timer()
+    assert beat.len() == 1
+    let (first2, last2, beat_count) = heartbeat_state(beat[0])
+    assert first2 == 1 && last2 == 3 && beat_count == 4
+    let again = r.on_heartbeat(first2, last2, beat_count)
+    let (base2, have2, count2) = ack_state(again[0])
+    assert base2 == 1 && is_sns(have2, [2, 3]) && count2 == 2
+
+    // The repair arrives. The repeated 3 is a duplicate: it changes nothing and asks nothing.
+    let dup = r.on_data(3, payload(3))
+    assert dup.len() == 0 && r.pending.len() == 2 && r.ready.len() == 0
+    r.on_data(1, payload(1))
+    let (got, r_after) = r.take()
+    assert got.len() == 3
+    assert got[0].sn == 1 && got[1].sn == 2 && got[2].sn == 3
+    assert is_sample(got[0].payload, 1)
+    assert is_sample(got[1].payload, 2)
+    assert is_sample(got[2].payload, 3)
+    assert r_after.ready.len() == 0 && r_after.pending.len() == 0 && r_after.last_sn == 3
+
+    // A heartbeat now only gets the confirmation: nothing missing from 4 on.
+    let done = r_after.on_heartbeat(1, 3, 5)
+    let (base3, have3, _) = ack_state(done[0])
+    assert base3 == 4 && have3.len() == 0
+}
+
+fn count_to(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for i in 1..(n + 1) {
+        out.push(i)
+    }
+    out
+}
+
+fn sns_of(v: Vec<blood_rtps.Sample>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for s in v {
+        out.push(s.sn)
+    }
+    out
+}
+
+/// For a Gap action: where it starts and the other numbers it declares irrelevant.
+fn gap_state(a: blood_rtps.Action) -> (u64, Vec<u64>) {
+    match a {
+        .Gap { gap_start, irrelevant, .. } => (gap_start, sns(irrelevant.items())),
+        _ => {
+            assert false
+            (0, [])
+        },
+    }
+}
+
+fn apply_gap(mut r: blood_rtps.ReliableReader, a: blood_rtps.Action) -> Vec<blood_rtps.Action> {
+    match a {
+        .Gap { gap_start, irrelevant, .. } => r.on_gap(gap_start, irrelevant),
+        _ => [],
+    }
+}
+
+fn set_from(base: u64) -> blood_rtps.SequenceNumberSet {
+    blood_rtps.SequenceNumberSet.from_base(blood_rtps.SequenceNumber.from_u64(base)) ?? blood_rtps.SequenceNumberSet.empty()
+}
+
+test "samples above a gap are held and delivered in order once the gap fills; duplicates and zero are dropped" {
+    let r = blood_rtps.ReliableReader.new(reader_guid(2), writer_guid(1))
+    let zero = r.on_data(0, payload(9))
+    assert zero.len() == 0
+    r.on_data(5, payload(5))
+    r.on_data(3, payload(3))
+    let dup = r.on_data(5, payload(5))
+    assert dup.len() == 0 && r.pending.len() == 2 && r.ready.len() == 0
+    r.on_data(4, payload(4))
+    assert r.ready.len() == 0 && r.pending.len() == 3
+    r.on_data(2, payload(2))
+    assert r.ready.len() == 0
+    r.on_data(1, payload(1))
+    assert r.ready.len() == 5 && r.pending.len() == 0 && r.last_sn == 5
+    let (got, r_after) = r.take()
+    assert is_sns(sns_of(got), [1, 2, 3, 4, 5])
+    assert is_sample(got[2].payload, 3) && is_sample(got[4].payload, 5)
+    assert r_after.ready.len() == 0
+    let old = r_after.on_data(3, payload(3))
+    assert old.len() == 0 && r_after.ready.len() == 0
+}
+
+test "a stale ACKNACK and an ACKNACK from an unknown reader change nothing" {
+    let w = blood_rtps.ReliableWriter.new(writer_guid(1), 16)
+    w.add_reader(reader_guid(2))
+    let (sn1, a1) = w.write(payload(1))
+    let (sn2, a2) = w.write(payload(2))
+    let (sn3, a3) = w.write(payload(3))
+    let first = w.on_acknack(reader_guid(2), set_from(2), 7)
+    assert first.len() == 2
+    assert_is_data(first[0], .Some(reader_guid(2)), 2)
+    assert_is_data(first[1], .Some(reader_guid(2)), 3)
+    assert w.readers[0].ack_count == 7
+    // Count 6 is older than the 7 already accepted: even a wider request is ignored.
+    let stale = w.on_acknack(reader_guid(2), set_from(1), 6)
+    assert stale.len() == 0
+    assert (w.readers[0].missing.base().to_u64() ?? 0) == 2
+    // An unknown reader gets nothing, and does not appear.
+    let stranger = w.on_acknack(reader_guid(9), set_from(1), 1)
+    assert stranger.len() == 0 && w.readers.len() == 1
+    // The same count is accepted again (a repeated ACKNACK is not stale).
+    let again = w.on_acknack(reader_guid(2), set_from(2), 7)
+    assert again.len() == 2
+    // A reader that leaves is forgotten.
+    w.remove_reader(reader_guid(2))
+    w.remove_reader(reader_guid(2))
+    assert w.readers.len() == 0
+    let gone = w.on_acknack(reader_guid(2), set_from(1), 8)
+    assert gone.len() == 0
+}
+
+test "what the history no longer holds is announced with a GAP and the reader skips it" {
+    let w = blood_rtps.ReliableWriter.new(writer_guid(1), 2)
+    w.add_reader(reader_guid(2))
+    for i in 1..6 {
+        let (sn, acts) = w.write(payload(i.to_u8()))
+        assert sn == i
+        assert acts.len() == 2
+    }
+    assert w.first_sn() == 4 && w.last_sn == 5 && w.history.len() == 2
+    let (first, last, _) = heartbeat_state(w.on_timer()[0])
+    assert first == 4 && last == 5
+    // The reader lost everything and says so from 1.
+    let repair = w.on_acknack(reader_guid(2), set_from(1), 1)
+    assert repair.len() == 3
+    let (gap_start, others) = gap_state(repair[0])
+    assert gap_start == 1 && is_sns(others, [2, 3])
+    assert_is_data(repair[1], .Some(reader_guid(2)), 4)
+    assert_is_data(repair[2], .Some(reader_guid(2)), 5)
+    let r = blood_rtps.ReliableReader.new(reader_guid(2), writer_guid(1))
+    let after_gap = apply_gap(mut r, repair[0])
+    assert after_gap.len() == 0 && r.last_sn == 3
+    let held = r.on_data(5, payload(5))
+    assert held.len() == 1 && r.pending.len() == 1
+    r.on_data(4, payload(4))
+    let (got, _) = r.take()
+    assert is_sns(sns_of(got), [4, 5])
+    // A reader that kept 1 and 3 is only told about 2.
+    let some = set_from(2)
+    some.insert(blood_rtps.SequenceNumber.from_u64(3))
+    let repair2 = w.on_acknack(reader_guid(2), some, 2)
+    assert repair2.len() == 3
+    let (gap_start2, others2) = gap_state(repair2[0])
+    assert gap_start2 == 2 && others2.len() == 0
+    assert_is_data(repair2[1], .Some(reader_guid(2)), 4)
+    assert_is_data(repair2[2], .Some(reader_guid(2)), 5)
+}
+
+test "a gap wider than one bitmap is announced in several GAP messages" {
+    let w = blood_rtps.ReliableWriter.new(writer_guid(1), 1)
+    w.add_reader(reader_guid(2))
+    for i in 1..601 {
+        let (sn, _) = w.write(payload(i.to_u8()))
+        assert sn == i
+    }
+    assert w.first_sn() == 600 && w.last_sn == 600
+    let repair = w.on_acknack(reader_guid(2), set_from(1), 1)
+    // 599 numbers below the history: gapStart plus 256 per message — 1..257, 258..514, 515..599.
+    assert repair.len() == 4
+    let (s1, o1) = gap_state(repair[0])
+    assert s1 == 1 && o1.len() == 256 && o1[0] == 2 && o1[255] == 257
+    let (s2, o2) = gap_state(repair[1])
+    assert s2 == 258 && o2.len() == 256 && o2[0] == 259 && o2[255] == 514
+    let (s3, o3) = gap_state(repair[2])
+    assert s3 == 515 && o3.len() == 84 && o3[0] == 516 && o3[83] == 599
+    assert_is_data(repair[3], .Some(reader_guid(2)), 600)
+    let r = blood_rtps.ReliableReader.new(reader_guid(2), writer_guid(1))
+    apply_gap(mut r, repair[0])
+    assert r.last_sn == 257
+    apply_gap(mut r, repair[1])
+    assert r.last_sn == 514
+    apply_gap(mut r, repair[2])
+    assert r.last_sn == 599
+    r.on_data(600, payload(200))
+    let (got, _) = r.take()
+    assert is_sns(sns_of(got), [600])
+}
+
+test "a late reader is sent the whole history after it answers the first heartbeat" {
+    let w = blood_rtps.ReliableWriter.new(writer_guid(1), 16)
+    let early = reader_guid(2)
+    let late = reader_guid(3)
+    w.add_reader(early)
+    for i in 1..4 {
+        let (_, _) = w.write(payload(i.to_u8()))
+    }
+    w.add_reader(late)
+    assert w.readers.len() == 2
+    assert (w.readers[1].missing.base().to_u64() ?? 0) == 4
+    let (first, last, count) = heartbeat_state(w.on_timer()[0])
+    assert first == 1 && last == 3 && count == 4
+    let r = blood_rtps.ReliableReader.new(late, writer_guid(1))
+    let ask = r.on_heartbeat(first, last, count)
+    let (base, have, ask_count) = ack_state(ask[0])
+    assert base == 1 && have.len() == 0 && ask_count == 1
+    let all = accept(mut w, ask[0])
+    assert all.len() == 3
+    assert_is_data(all[0], .Some(late), 1)
+    assert_is_data(all[1], .Some(late), 2)
+    assert_is_data(all[2], .Some(late), 3)
+    assert w.readers[0].ack_count == 0
+    assert w.readers[1].ack_count == 1
+}
+
+test "beyond 256 numbers above a gap nothing is kept and the gap is asked for" {
+    let r = blood_rtps.ReliableReader.new(reader_guid(2), writer_guid(1))
+    let far = r.on_data(257, payload(1))
+    assert far.len() == 1 && r.pending.len() == 0
+    let (base, have, _) = ack_state(far[0])
+    assert base == 1 && have.len() == 0
+    r.on_data(256, payload(2))
+    assert r.pending.len() == 1
+    for i in 2..256 {
+        let sn = 257 - i
+        r.on_data(sn, payload(sn.to_u8()))
+    }
+    assert r.pending.len() == 255
+    // The window is full: one more is not kept, and nothing new is asked (the gap was).
+    let full = r.on_data(257, payload(1))
+    assert full.len() == 0 && r.pending.len() == 255
+    r.on_data(1, payload(1))
+    assert r.last_sn == 256 && r.ready.len() == 256 && r.pending.len() == 0
+    let (got, _) = r.take()
+    assert is_sns(sns_of(got), count_to(256))
+}
+
+test "a heartbeat whose firstSN is beyond the next expected makes everything before it irrelevant" {
+    let r = blood_rtps.ReliableReader.new(reader_guid(2), writer_guid(1))
+    r.on_data(6, payload(6))
+    assert r.pending.len() == 1
+    let ask = r.on_heartbeat(5, 7, 1)
+    let (base, have, count) = ack_state(ask[0])
+    assert base == 5 && is_sns(have, [6]) && count == 2
+    assert r.last_sn == 4
+    // A count lower than the last accepted is stale; the same count is answered again.
+    let stale = r.on_heartbeat(5, 7, 0)
+    assert stale.len() == 0
+    let again = r.on_heartbeat(5, 7, 1)
+    assert again.len() == 1
+    // Once 5 arrives, the held 6 follows it.
+    r.on_data(5, payload(5))
+    let (got, _) = r.take()
+    assert is_sns(sns_of(got), [5, 6])
+}
+
+test "nothing is sent before the first sample" {
+    let w = blood_rtps.ReliableWriter.new(writer_guid(1), 4)
+    assert w.on_timer().len() == 0
+    assert w.first_sn() == 0 && w.last_sn == 0
+    assert is_payload(w.entry(1), 0) == false
+    let (sn, acts) = w.write(payload(1))
+    assert sn == 1 && acts.len() == 2
+    let (first, last, _) = heartbeat_state(acts[1])
+    assert first == 1 && last == 1
+}
+
+fn header(prefix: blood_rtps.GuidPrefix) -> blood_rtps.MessageHeader {
+    blood_rtps.MessageHeader {
+        version: blood_rtps.PROTOCOL_VERSION,
+        vendor_id: blood_rtps.VENDORID_UNKNOWN,
+        guid_prefix: prefix,
+    }
+}
+
+/// The sender's side of the wire: one message in `rep`, each action a submessage. The payload
+/// of a Data action is the writer's history entry; the entries are collected first so that
+/// they outlive the message that borrows them.
+fn emit(actions: Vec<blood_rtps.Action>, prefix: blood_rtps.GuidPrefix, w: blood_rtps.ReliableWriter, rep: blood_rtps.Endianness) -> Vec<u8> fails { blood_rtps.Error } {
+    let held: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    for i in 0..actions.len() {
+        match actions[i] {
+            .Data { sn, .. } => held.push(w.entry(sn) ?? Vec.new<u8>()),
+            _ => (),
+        }
+    }
+    let m = blood_rtps.Message.new(header(prefix))
+    let k = 0
+    for i in 0..actions.len() {
+        match actions[i] {
+            .Data { .. } => {
+                m.push(blood_rtps.action_submessage(actions[i], held[k].view_of())?)
+                k += 1
+            },
+            _ => m.push(blood_rtps.action_submessage(actions[i], [])?),
+        }
+    }
+    blood_rtps.encode(m, rep)?
+}
+
+fn decoded(data: [u8]) -> blood_rtps.Message fails { blood_rtps.Error } {
+    let stats = blood_rtps.ParseStats.new()
+    let m = blood_rtps.decode(data, mut stats)?
+    assert stats.malformed == 0 && stats.invalid_submessages == 0 && stats.unknown_submessages == 0
+    m
+}
+
+/// The reader's side of the wire: applies every submessage of a datagram.
+fn receive(mut r: blood_rtps.ReliableReader, data: [u8]) -> Vec<blood_rtps.Action> fails { blood_rtps.Error } {
+    let m = decoded(data)?
+    let out: Vec<blood_rtps.Action> = Vec.new<blood_rtps.Action>()
+    for i in 0..m.submessages.len() {
+        match m.submessages[i] {
+            .Data { writer_sn, payload: .Some(pl), .. } => out.append_move(move r.on_data(writer_sn.to_u64() ?? 0, pl.bytes.to_vec())),
+            .Heartbeat { first_sn, last_sn, count, .. } => out.append_move(move r.on_heartbeat(first_sn.to_u64() ?? 0, last_sn.to_u64() ?? 0, count)),
+            .Gap { gap_start, gap_list, .. } => out.append_move(move r.on_gap(gap_start.to_u64() ?? 0, gap_list)),
+            _ => assert false,
+        }
+    }
+    out
+}
+
+/// The writer's side of the wire: applies every ACKNACK of a datagram.
+fn acknowledge(mut w: blood_rtps.ReliableWriter, data: [u8]) -> Vec<blood_rtps.Action> fails { blood_rtps.Error } {
+    let m = decoded(data)?
+    let out: Vec<blood_rtps.Action> = Vec.new<blood_rtps.Action>()
+    for i in 0..m.submessages.len() {
+        match m.submessages[i] {
+            .AckNack { reader_id, writer_id, reader_sn_state, count, .. } => {
+                assert writer_id == w.writer.entity_id
+                let reader = blood_rtps.Guid { prefix: m.header.guid_prefix, entity_id: reader_id }
+                out.append_move(move w.on_acknack(reader, reader_sn_state, count))
+            },
+            _ => assert false,
+        }
+    }
+    out
+}
+
+/// Writer to reader: the datagram lives inside the call.
+fn to_reader(mut r: blood_rtps.ReliableReader, actions: Vec<blood_rtps.Action>, prefix: blood_rtps.GuidPrefix, w: blood_rtps.ReliableWriter, rep: blood_rtps.Endianness) -> Vec<blood_rtps.Action> fails { blood_rtps.Error } {
+    let datagram = emit(actions, prefix, w, rep)?
+    receive(mut r, datagram.view_of())?
+}
+
+/// Reader to writer: the datagram lives inside the call.
+fn to_writer(mut w: blood_rtps.ReliableWriter, actions: Vec<blood_rtps.Action>, prefix: blood_rtps.GuidPrefix, rep: blood_rtps.Endianness) -> Vec<blood_rtps.Action> fails { blood_rtps.Error } {
+    let datagram = emit(actions, prefix, w, rep)?
+    acknowledge(mut w, datagram.view_of())?
+}
+
+fn wire_round_trip(rep: blood_rtps.Endianness) fails { blood_rtps.Error } {
+    let w = blood_rtps.ReliableWriter.new(writer_guid(1), 16)
+    w.add_reader(reader_guid(2))
+    let r = blood_rtps.ReliableReader.new(reader_guid(2), writer_guid(1))
+    let wp = writer_guid(1).prefix
+    let rp = reader_guid(2).prefix
+    let (sn1, a1) = w.write(payload(1))
+    let (sn2, a2) = w.write(payload(2))
+    let (sn3, a3) = w.write(payload(3))
+    // The datagram of sample 1 is lost; those of 2 and 3 arrive.
+    let asks = to_reader(mut r, a2, wp, w, rep)?
+    to_reader(mut r, a3, wp, w, rep)?
+    assert r.ready.len() == 0 && r.pending.len() == 2
+    // Two ACKNACKs: the request made when 2 arrived, and the answer to the heartbeat that came with it.
+    assert asks.len() == 2
+    // The reader's ACKNACK goes over the wire; the writer answers with what lacked then: 1 and 3.
+    let repair = to_writer(mut w, asks, rp, rep)?
+    // Each ACKNACK retransmits what lacked: 1 and 3, twice over; the reader drops the repeats.
+    assert repair.len() == 4
+    to_reader(mut r, repair, wp, w, rep)?
+    let (got, r2) = r.take()
+    assert is_sns(sns_of(got), [1, 2, 3])
+    assert is_sample(got[1].payload, 2) && is_sample(got[2].payload, 3)
+    // A periodic heartbeat, over the wire, gets the confirmation; it retransmits nothing.
+    let beat = w.on_timer()
+    let confirm = to_reader(mut r2, beat, wp, w, rep)?
+    let (base, have, _) = ack_state(confirm[0])
+    assert base == 4 && have.len() == 0
+    let none = to_writer(mut w, confirm, rp, rep)?
+    assert none.len() == 0
+    // A GAP over the wire. A fresh reader got sample 3 by itself (the heartbeat of its datagram
+    // was lost) and asks from 1; a history of one sample no longer holds 1 and 2.
+    let w3 = blood_rtps.ReliableWriter.new(writer_guid(3), 1)
+    w3.add_reader(reader_guid(2))
+    for i in 1..4 {
+        let (_, _) = w3.write(payload(i.to_u8()))
+    }
+    let r3 = blood_rtps.ReliableReader.new(reader_guid(2), writer_guid(3))
+    let ask3 = r3.on_data(3, payload(3))
+    assert ask3.len() == 1
+    // It asks from 1 and says it has 3.
+    let (b3, h3, _) = ack_state(ask3[0])
+    assert b3 == 1 && is_sns(h3, [3])
+    // The writer answers with the GAP alone: 3 is not retransmitted to a reader that has it.
+    let fix = to_writer(mut w3, ask3, rp, rep)?
+    assert fix.len() == 1
+    let (gs, others) = gap_state(fix[0])
+    assert gs == 1 && is_sns(others, [2])
+    to_reader(mut r3, fix, writer_guid(3).prefix, w3, rep)?
+    let (got3, _) = r3.take()
+    assert is_sns(sns_of(got3), [3])
+}
+
+test "actions travel as submessages: encoded, decoded, and they drive the peer (little and big endian)" {
+    wire_round_trip(blood_rtps.Endianness.LittleEndian)?
+    wire_round_trip(blood_rtps.Endianness.BigEndian)?
+}
+
+test "a Data action needs the encapsulation header" {
+    let a = blood_rtps.Action.Data { writer: writer_guid(1), reader: .None, sn: 1 }
+    let short = blood_rtps.action_submessage(a, [1, 2, 3])
+    assert short.is_err()
+}
+
+test "random datagram losses are repaired in order over the wire and nothing is delivered twice" (seed: u64, mut t: std.Tape) {
+    let n = 12 + t.pick(24)
+    let w = blood_rtps.ReliableWriter.new(writer_guid(1), n)
+    w.add_reader(reader_guid(2))
+    let r = blood_rtps.ReliableReader.new(reader_guid(2), writer_guid(1))
+    let wp = writer_guid(1).prefix
+    let rp = reader_guid(2).prefix
+    let rep = if t.pick(2) == 0 { blood_rtps.Endianness.LittleEndian } else { blood_rtps.Endianness.BigEndian }
+    // Lossy phase: every datagram crosses unless the tape drops it.
+    for i in 1..(n + 1) {
+        let (_, acts) = w.write(payload(i.to_u8()))
+        if t.pick(4) != 0 {
+            let asks = to_reader(mut r, acts, wp, w, rep)?
+            if asks.len() > 0 && t.pick(4) != 0 {
+                let repair = to_writer(mut w, asks, rp, rep)?
+                if t.pick(4) != 0 {
+                    to_reader(mut r, repair, wp, w, rep)?
+                }
+            }
+        }
+    }
+    // Repair phase: nothing is lost any more; heartbeats and answers converge.
+    let rounds = 0
+    let done = false
+    while !done && rounds < 4 * n + 8 {
+        let beat = w.on_timer()
+        let asks = to_reader(mut r, beat, wp, w, rep)?
+        let repair = to_writer(mut w, asks, rp, rep)?
+        to_reader(mut r, repair, wp, w, rep)?
+        if r.last_sn == n && r.pending.len() == 0 {
+            done = true
+        }
+        rounds += 1
+    }
+    assert done
+    let (got, _) = r.take()
+    assert is_sns(sns_of(got), count_to(n))
+}
+

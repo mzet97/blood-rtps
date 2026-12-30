@@ -1,0 +1,462 @@
+namespace blood_rtps
+
+// Reliability as pure transitions (RTPS 2.5 §§ 8.3.8.2–8.3.8.6, 9.4.5.3–9.4.5.7). A reliable
+// writer keeps a history and, per reader, what that reader has not acknowledged; a reliable
+// reader keeps, per writer, what it has received in order and what it holds above a gap. Every
+// transition is a plain function: it consumes the event, updates the state in place and returns
+// the submessages the adapter must send. Nothing here reads a socket or a clock; the adapter
+// calls `ReliableWriter.on_timer` when its heartbeat timer fires.
+
+/// One sample as kept in histories: the writer's sequence number and its SerializedPayload
+/// (encapsulation header included), owned.
+pub struct Sample {
+    pub sn: u64
+    pub payload: Vec<u8>
+}
+
+/// What a transition asks the adapter to send. `reader: .None` addresses every reader
+/// (readerId ENTITYID_UNKNOWN). For a Data action the adapter fetches the payload with
+/// `ReliableWriter.entry` and builds the submessage with `action_submessage`.
+pub enum Action {
+    Data { writer: Guid, reader: Option<Guid>, sn: u64 }
+    Heartbeat { writer: Guid, reader: Option<Guid>, first_sn: u64, last_sn: u64, count: u32 }
+    AckNack { reader: Guid, writer: Guid, missing: SequenceNumberSet, count: u32 }
+    Gap { reader: Guid, writer: Guid, gap_start: u64, irrelevant: SequenceNumberSet }
+}
+
+/// Samples a reader holds at most above a gap: the 256 numbers of one bitmap (§ 9.4.2.5).
+pub const MAX_PENDING: u64 = 256
+
+/// The next count of a HEARTBEAT or ACKNACK; 0 is never used.
+fn next_count(c: u32) -> u32 {
+    if c == 4294967295 { 1 } else { c + 1 }
+}
+
+/// An empty set whose bitmap starts at `n`, which must be a valid sequence number.
+fn set_at(n: u64) -> SequenceNumberSet {
+    match SequenceNumberSet.from_base(SequenceNumber.from_u64(n)) {
+        .Some(s) => s,
+        .None => SequenceNumberSet.empty(),
+    }
+}
+
+/// The same members, with the bitmap starting at `base`.
+fn rebased(s: SequenceNumberSet, base: u64) -> SequenceNumberSet {
+    let out = set_at(base)
+    for sn in s.items() {
+        out.insert(sn)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writer
+// ---------------------------------------------------------------------------------------------
+
+/// State a reliable writer keeps for one matched reader.
+pub struct ReaderProxy {
+    pub reader: Guid
+    /// What the reader has not acknowledged, as its last accepted ACKNACK stated it: the base
+    /// is the smallest number it lacks, the bitmap the ones above it that it has. An empty
+    /// bitmap with base = last_sn + 1 means nothing is known to be missing.
+    pub missing: SequenceNumberSet
+    /// Count of that ACKNACK. Lower counts are stale and ignored.
+    pub ack_count: u32
+}
+
+/// A reliable writer: a bounded history and one proxy per matched reader.
+pub struct ReliableWriter {
+    pub writer: Guid
+    /// Samples kept for (re)transmission, oldest first.
+    pub history: Vec<Sample>
+    depth: u64
+    /// Sequence number of the newest sample written; 0 before the first.
+    pub last_sn: u64
+    /// Count of the last HEARTBEAT sent.
+    pub heartbeat_count: u32
+    pub readers: Vec<ReaderProxy>
+}
+
+/// `depth` is at least 1: the history keeps that many of the newest samples.
+pub fn ReliableWriter.new(writer: Guid, depth: u64) -> ReliableWriter {
+    let d = if depth == 0 { 1 } else { depth }
+    ReliableWriter {
+        writer,
+        history: Vec.new<Sample>(),
+        depth: d,
+        last_sn: 0,
+        heartbeat_count: 0,
+        readers: Vec.new<ReaderProxy>(),
+    }
+}
+
+fn proxy_index(w: ReliableWriter, reader: Guid) -> Option<u64> {
+    for i in 0..w.readers.len() {
+        if w.readers[i].reader == reader {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Starts tracking a reader. Nothing is sent to it until it answers a HEARTBEAT with an
+/// ACKNACK: what it already has is the reader's to say.
+pub fn ReliableWriter.add_reader(mut w: ReliableWriter, reader: Guid) {
+    match proxy_index(w, reader) {
+        .Some(_) => (),
+        .None => w.readers.push(ReaderProxy { reader, missing: set_at(w.last_sn + 1), ack_count: 0 }),
+    }
+}
+
+pub fn ReliableWriter.remove_reader(mut w: ReliableWriter, reader: Guid) {
+    match proxy_index(w, reader) {
+        .Some(i) => {
+            w.readers.try_remove(i)
+            ()
+        },
+        .None => (),
+    }
+}
+
+/// The oldest sequence number the history still holds; 0 when it is empty.
+pub fn ReliableWriter.first_sn(w: ReliableWriter) -> u64 {
+    if w.history.is_empty() {
+        return 0
+    }
+    w.history[0].sn
+}
+
+fn ReliableWriter.heartbeat(mut w: ReliableWriter, reader: Option<Guid>) -> Action {
+    w.heartbeat_count = next_count(w.heartbeat_count)
+    Action.Heartbeat { writer: w.writer, reader, first_sn: w.first_sn(), last_sn: w.last_sn, count: w.heartbeat_count }
+}
+
+/// Stores a sample, evicting the oldest beyond the depth, and returns its sequence number
+/// with what to send: the DATA for every reader and a HEARTBEAT telling them what exists.
+pub fn ReliableWriter.write(mut w: ReliableWriter, move payload: Vec<u8>) -> (u64, Vec<Action>) {
+    let sn = w.last_sn + 1
+    w.last_sn = sn
+    w.history.push(Sample { sn, payload })
+    while w.history.len() > w.depth {
+        w.history.drop_front(1)
+    }
+    let out: Vec<Action> = Vec.new<Action>()
+    out.push(Action.Data { writer: w.writer, reader: .None, sn })
+    out.push(w.heartbeat(.None))
+    (sn, out)
+}
+
+/// The periodic HEARTBEAT: what the adapter sends when its timer fires. Nothing before the
+/// first sample.
+pub fn ReliableWriter.on_timer(mut w: ReliableWriter) -> Vec<Action> {
+    let out: Vec<Action> = Vec.new<Action>()
+    if w.history.is_empty() {
+        return out
+    }
+    out.push(w.heartbeat(.None))
+    out
+}
+
+/// A copy of the payload of history entry `sn`, for the adapter to send a Data action.
+pub fn ReliableWriter.entry(w: ReliableWriter, sn: u64) -> Option<Vec<u8>> {
+    for s in w.history {
+        if s.sn == sn {
+            return .Some(s.payload.view_of().to_vec())
+        }
+    }
+    .None
+}
+
+/// Applies a reader's ACKNACK. A stale count (lower than the last accepted one) or an unknown
+/// reader changes nothing. Returns a retransmission for every number the reader lacks and the
+/// history still holds, preceded by a GAP for what it lacks and the history no longer has
+/// (§ 8.3.8.4): gapStart plus a 256-bit bitmap per message, so a long stretch needs several.
+pub fn ReliableWriter.on_acknack(mut w: ReliableWriter, reader: Guid, reader_sn_state: SequenceNumberSet, count: u32) -> Vec<Action> {
+    let out: Vec<Action> = Vec.new<Action>()
+    let i = match proxy_index(w, reader) {
+        .Some(i) => i,
+        .None => return out,
+    }
+    if count < w.readers[i].ack_count {
+        return out
+    }
+    w.readers[i].missing = reader_sn_state.cloned()
+    w.readers[i].ack_count = count
+    let base = match reader_sn_state.base().to_u64() {
+        .Some(b) => b,
+        .None => return out,
+    }
+    let first = w.first_sn()
+    let last = w.last_sn
+    if base > last || first == 0 {
+        return out
+    }
+    // Below the history, only what the reader has not got is irrelevant.
+    let gap_at = base
+    while gap_at < first {
+        let irrelevant = set_at(gap_at + 1)
+        let top = gap_at + 1 + SEQUENCE_NUMBER_SET_MAX_BITS.to_u64()
+        if top > first {
+            top = first
+        }
+        for sn in (gap_at + 1)..top {
+            if !reader_sn_state.contains(SequenceNumber.from_u64(sn)) {
+                irrelevant.insert(SequenceNumber.from_u64(sn))
+            }
+        }
+        out.push(Action.Gap { reader, writer: w.writer, gap_start: gap_at, irrelevant })
+        gap_at = top
+    }
+    let from = if base < first { first } else { base }
+    for sn in from..(last + 1) {
+        if !reader_sn_state.contains(SequenceNumber.from_u64(sn)) {
+            out.push(Action.Data { writer: w.writer, reader: .Some(reader), sn })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reader
+// ---------------------------------------------------------------------------------------------
+
+/// A reliable reader's state for one remote writer.
+pub struct ReliableReader {
+    /// This reader, the readerId of its ACKNACKs.
+    pub reader: Guid
+    /// The remote writer these samples come from.
+    pub writer: Guid
+    /// Highest sequence number received in order; 0 before the first.
+    pub last_sn: u64
+    /// Received above last_sn, waiting for the gap to fill: the bitmap starts at last_sn + 1.
+    pub ahead: SequenceNumberSet
+    /// The payloads of the samples in `ahead`.
+    pub pending: Vec<Sample>
+    /// Numbers a GAP said will not come, waiting for last_sn to reach them: the bitmap starts
+    /// at last_sn + 1, like `ahead`.
+    pub skipped: SequenceNumberSet
+    /// Count of the last accepted HEARTBEAT; lower counts are stale.
+    pub heartbeat_count: u32
+    /// Count of the last ACKNACK sent.
+    pub ack_count: u32
+    /// Delivered in order, not yet taken.
+    pub ready: Vec<Sample>
+}
+
+pub fn ReliableReader.new(reader: Guid, writer: Guid) -> ReliableReader {
+    ReliableReader {
+        reader,
+        writer,
+        last_sn: 0,
+        ahead: set_at(1),
+        pending: Vec.new<Sample>(),
+        skipped: set_at(1),
+        heartbeat_count: 0,
+        ack_count: 0,
+        ready: Vec.new<Sample>(),
+    }
+}
+
+/// The readerSNState of an ACKNACK (§ 8.3.8.4): base = the next number expected, bitmap = the
+/// ones up to `up_to` that are already held.
+pub fn ReliableReader.missing(r: ReliableReader, up_to: u64) -> SequenceNumberSet {
+    let set = set_at(r.last_sn + 1)
+    for sn in r.ahead.items() {
+        let n = sn.to_u64() ?? 0
+        if n <= up_to {
+            set.insert(sn)
+        }
+    }
+    set
+}
+
+fn ask(mut r: ReliableReader, up_to: u64) -> Action {
+    r.ack_count = next_count(r.ack_count)
+    Action.AckNack { reader: r.reader, writer: r.writer, missing: r.missing(up_to), count: r.ack_count }
+}
+
+/// Moves the held sample `sn` to `ready`.
+fn take_pending(mut r: ReliableReader, sn: u64) {
+    for i in 0..r.pending.len() {
+        if r.pending[i].sn == sn {
+            match r.pending.try_remove(i) {
+                .Some(s) => r.ready.push(s),
+                .None => (),
+            }
+            return
+        }
+    }
+}
+
+/// Delivers every held sample that now follows last_sn, in order, stepping over the numbers a
+/// GAP ruled out; both bitmaps then start at the next number expected.
+fn deliver_waiting(mut r: ReliableReader) {
+    let more = true
+    while more {
+        let next = r.last_sn + 1
+        if r.ahead.contains(SequenceNumber.from_u64(next)) {
+            take_pending(mut r, next)
+            r.last_sn = next
+        } else if r.skipped.contains(SequenceNumber.from_u64(next)) {
+            r.last_sn = next
+        } else {
+            more = false
+        }
+    }
+    r.ahead = rebased(r.ahead, r.last_sn + 1)
+    r.skipped = rebased(r.skipped, r.last_sn + 1)
+}
+
+/// Offers a sample. In order, it is delivered together with everything that waited for it.
+/// Above a gap, it is kept and the writer is asked for the gap at once — once per gap, the
+/// heartbeat asks again. Duplicates are dropped. Beyond MAX_PENDING above the gap nothing is
+/// kept; the gap is asked for instead.
+pub fn ReliableReader.on_data(mut r: ReliableReader, sn: u64, move payload: Vec<u8>) -> Vec<Action> {
+    let out: Vec<Action> = Vec.new<Action>()
+    if sn == 0 || sn <= r.last_sn || r.ahead.contains(SequenceNumber.from_u64(sn)) {
+        return out
+    }
+    if sn == r.last_sn + 1 {
+        r.ready.push(Sample { sn, payload })
+        r.last_sn += 1
+        deliver_waiting(mut r)
+        return out
+    }
+    let was_empty = r.ahead.is_empty()
+    if sn - r.last_sn - 1 < SEQUENCE_NUMBER_SET_MAX_BITS.to_u64() && r.pending.len() < MAX_PENDING {
+        r.ahead.insert(SequenceNumber.from_u64(sn))
+        r.pending.push(Sample { sn, payload })
+    }
+    if was_empty {
+        out.push(ask(mut r, sn))
+    }
+    out
+}
+
+/// Applies a GAP (§ 8.3.8.4): `gap_start` and the members of `irrelevant` will not be sent.
+/// Those within the window are remembered and stepped over once last_sn reaches them, and
+/// whatever was held behind them is delivered. Nothing is sent: the answer travels with the
+/// ACKNACK of the next heartbeat.
+pub fn ReliableReader.on_gap(mut r: ReliableReader, gap_start: u64, irrelevant: SequenceNumberSet) -> Vec<Action> {
+    let out: Vec<Action> = Vec.new<Action>()
+    if gap_start > r.last_sn {
+        r.skip(gap_start)
+    }
+    for sn in irrelevant.items() {
+        r.skip(sn.to_u64() ?? 0)
+    }
+    deliver_waiting(mut r)
+    out
+}
+
+/// Remembers that `sn` will not come. The window holds SEQUENCE_NUMBER_SET_MAX_BITS numbers
+/// from last_sn + 1, and a GAP covers one more than that: when it is full, what can be
+/// delivered is delivered first, which starts the bitmap further up.
+fn ReliableReader.skip(mut r: ReliableReader, sn: u64) {
+    if sn <= r.last_sn {
+        return
+    }
+    let wants = SequenceNumber.from_u64(sn)
+    if r.skipped.insert(wants) {
+        return
+    }
+    deliver_waiting(mut r)
+    r.skipped.insert(wants)
+    ()
+}
+
+/// Applies a HEARTBEAT. A count lower than the last accepted one is stale and ignored. A
+/// firstSN beyond the next expected number makes everything before it irrelevant: the writer
+/// no longer has it. The reader answers with an ACKNACK for what it lacks, or with the
+/// confirmation that it has everything up to lastSN.
+pub fn ReliableReader.on_heartbeat(mut r: ReliableReader, first_sn: u64, last_sn: u64, count: u32) -> Vec<Action> {
+    let out: Vec<Action> = Vec.new<Action>()
+    if count < r.heartbeat_count {
+        return out
+    }
+    r.heartbeat_count = count
+    if first_sn > r.last_sn + 1 && first_sn > 1 {
+        r.last_sn = first_sn - 1
+        deliver_waiting(mut r)
+    }
+    out.push(ask(mut r, last_sn))
+    out
+}
+
+/// Hands out the samples delivered in order and empties the queue.
+pub fn ReliableReader.take(move r: ReliableReader) -> (Vec<Sample>, ReliableReader) {
+    let ready = r.ready
+    (
+        ready,
+        ReliableReader {
+            reader: r.reader,
+            writer: r.writer,
+            last_sn: r.last_sn,
+            ahead: r.ahead,
+            pending: r.pending,
+            skipped: r.skipped,
+            heartbeat_count: r.heartbeat_count,
+            ack_count: r.ack_count,
+            ready: Vec.new<Sample>(),
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// The wire
+// ---------------------------------------------------------------------------------------------
+
+fn addressed(reader: Option<Guid>) -> EntityId {
+    match reader {
+        .Some(g) => g.entity_id,
+        .None => ENTITYID_UNKNOWN,
+    }
+}
+
+/// The submessage that carries an action (§§ 9.4.5.3–9.4.5.7), for `encode`. For a Data action
+/// `payload` is the history entry, lent by the caller, who keeps it alive while the submessage
+/// is; it must hold at least the four-octet encapsulation header. The ACKNACK is final: no
+/// HEARTBEAT is expected in answer.
+pub fn action_submessage(a: Action, payload: [u8]) -> Result<Submessage, Error> {
+    let sub: Result<Submessage, Error> = try {
+        match a {
+            .Data { writer, reader, sn } => {
+                let p = match SerializedPayload.new(payload) {
+                    .Some(p) => p,
+                    .None => fail Error.InvalidPayload { at: 0, len: payload.len() },
+                }
+                Submessage.Data {
+                    reader_id: addressed(reader),
+                    writer_id: writer.entity_id,
+                    writer_sn: SequenceNumber.from_u64(sn),
+                    inline_qos: Vec.new<Parameter>(),
+                    payload: .Some(p),
+                    payload_is_key: false,
+                }
+            },
+            .Heartbeat { writer, reader, first_sn, last_sn, count } => Submessage.Heartbeat {
+                reader_id: addressed(reader),
+                writer_id: writer.entity_id,
+                first_sn: SequenceNumber.from_u64(first_sn),
+                last_sn: SequenceNumber.from_u64(last_sn),
+                count,
+                is_final: false,
+                liveliness: false,
+            },
+            .AckNack { reader, writer, missing, count } => Submessage.AckNack {
+                reader_id: reader.entity_id,
+                writer_id: writer.entity_id,
+                reader_sn_state: missing.cloned(),
+                count,
+                is_final: true,
+            },
+            .Gap { reader, writer, gap_start, irrelevant } => Submessage.Gap {
+                reader_id: reader.entity_id,
+                writer_id: writer.entity_id,
+                gap_start: SequenceNumber.from_u64(gap_start),
+                gap_list: irrelevant.cloned(),
+            },
+        }
+    }
+    sub
+}
