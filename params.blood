@@ -19,6 +19,7 @@ pub const PID_MULTICAST_LOCATOR: u16 = 0x0030
 pub const PID_DEFAULT_UNICAST_LOCATOR: u16 = 0x0031
 pub const PID_METATRAFFIC_UNICAST_LOCATOR: u16 = 0x0032
 pub const PID_METATRAFFIC_MULTICAST_LOCATOR: u16 = 0x0033
+pub const PID_DOMAIN_ID: u16 = 0x000f
 pub const PID_HISTORY: u16 = 0x0040
 pub const PID_DEFAULT_MULTICAST_LOCATOR: u16 = 0x0048
 pub const PID_PARTICIPANT_GUID: u16 = 0x0050
@@ -55,6 +56,7 @@ pub fn parameter_known(id: u16) -> bool {
         || id == PID_DEFAULT_UNICAST_LOCATOR
         || id == PID_METATRAFFIC_UNICAST_LOCATOR
         || id == PID_METATRAFFIC_MULTICAST_LOCATOR
+        || id == PID_DOMAIN_ID
         || id == PID_HISTORY
         || id == PID_DEFAULT_MULTICAST_LOCATOR
         || id == PID_PARTICIPANT_GUID
@@ -125,4 +127,14 @@ priv fn decode_parameters(mut c: Cursor, data: [u8], mut stats: ParseStats) -> V
         out.push(move p)
     }
     out
+}
+
+/// Decodes a parameter list that fills `bytes`: a SerializedPayload after its encapsulation
+/// header or a list received on its own. `little` is the byte order the encapsulation
+/// announced. The rules are those of `decode`: PID_PAD is skipped, an unknown ignorable id is
+/// skipped and counted, an unknown must-understand id fails.
+pub fn decode_parameter_list(bytes: [u8], little: bool, mut stats: ParseStats) -> Result<Vec<Parameter>, Error> {
+    let c = cursor_new(bytes)
+    cur_limit(mut c, little, bytes.len())
+    try { decode_parameters(mut c, bytes, mut stats)? }
 }

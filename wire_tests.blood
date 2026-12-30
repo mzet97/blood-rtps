@@ -728,3 +728,28 @@ test "a random single-byte mutation never delivers a sample it did not carry" (s
     }
     assert corrupted == 0
 }
+
+test "a parameter list decoded from a payload keeps the known, skips the ignorable and fails the must-understand one, in both byte orders" {
+    // CDR encapsulation stripped: PID_TOPIC_NAME "t", PID_SENTINEL — then an unknown ignorable id.
+    // A string<256> is a CDR string: length 1, "t", NUL, two of padding.
+    let list: [u8; 16] = [0x05, 0x00, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00, 0x74, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]
+    let stats = blood_rtps.ParseStats.new()
+    let params = blood_rtps.decode_parameter_list(list, true, mut stats)?
+    assert params.len() == 1
+    assert params[0].id == blood_rtps.PID_TOPIC_NAME && params[0].value.len() == 8 && params[0].value[4] == 't'
+    // Encoded big-endian, decoded as such.
+    let out: Vec<u8> = Vec.new<u8>()
+    blood_rtps.encode_parameters(mut out, false, [blood_rtps.Parameter { id: blood_rtps.PID_ENDPOINT_GUID, value: [9, 9, 9, 9] }])?
+    let big = blood_rtps.decode_parameter_list(out.view_of(), false, mut stats)?
+    assert big.len() == 1 && big[0].id == blood_rtps.PID_ENDPOINT_GUID && big[0].value[3] == 9
+    // An unknown must-understand parameter fails the list.
+    let bad: [u8; 12] = [0x34, 0x40, 0x04, 0x00, 0, 0, 0, 0, 0x01, 0x00, 0x00, 0x00]
+    let failed = blood_rtps.decode_parameter_list(bad, true, mut stats)
+    match failed {
+        .Err(e) => match e {
+            blood_rtps.Error.MustUnderstandParameter { id, .. } => assert id == 0x4034,
+            _ => assert false,
+        },
+        .Ok(_) => assert false,
+    }
+}
