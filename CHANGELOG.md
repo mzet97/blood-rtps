@@ -6,6 +6,73 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
+### Added
+- The three fragment kinds on the wire (RTPS 2.5 §§ 9.4.5.5, 9.4.5.8, 9.4.5.14; §§ 8.3.8.3,
+  8.3.8.7, 8.3.8.12): `DATA_FRAG` (0x16) with `fragment_starting_num`,
+  `fragments_in_submessage`, `fragment_size` and `sample_size`, the Q flag an inline QoS list and
+  the K flag a key value; `HEARTBEAT_FRAG` (0x13); `NACK_FRAG` (0x12); `FragmentNumberSet`
+  (§ 8.3.5.7, § 9.4.2.8). The validity each table states — zero numbers, a fragment beyond the
+  sample, a payload longer than its fragments, a misplaced parameter list, a range beyond 256
+  bits — makes the submessage `Invalid` and delivers nothing.
+- Fragmentation as transitions (§ 8.4.14.1): `ReliableWriter.set_fragmentation(fragment_size,
+  fragments_per_submessage)` and `ReliableWriter.fragment(sn, first, n)`; a sample above the
+  fragment size is written as `DataFrag` actions in order — the inline QoS with the first
+  fragment — and a sample that fits stays a `Data`; `fragment_count`, `fragment_offset`,
+  `fragment_len`. `ReliableReader.on_data_frag` re-assembles fragments whatever their order and
+  their number a submessage, delivers a complete sample as a `DATA` would and drops repeats;
+  `ReliableReader.on_heartbeat_frag` asks for the fragments still lacking with a `NackFrag`
+  action, and `ReliableWriter.on_nackfrag` answers with the missing fragments and a
+  `HeartbeatFrag` action, at most `MAX_REXMIT_FRAGMENTS` (64) to an ACKNACK. A sample of which
+  some fragments are held is neither asked for nor confirmed by the ACKNACK — a clear bit
+  confirms it, and CycloneDDS then repairs nothing; its missing fragments go by NACK_FRAG, at
+  most `MAX_NACKFRAGS_PER_HEARTBEAT` (4) samples a HEARTBEAT. A `GAP` drops the half-assembled
+  sample.
+- Bounded re-assembly: at most `MAX_REASSEMBLY` (4) samples at once, `MAX_SAMPLE_SIZE` (1 MiB)
+  each, for `REASSEMBLY_TIMEOUT_NS` (30 s); `ReliableReader.set_reassembly_limits`,
+  `ReliableReader.expire` (the next HEARTBEAT asks a sample given up for whole), and `FragStats`
+  on the reader — `received`, `completed`, `duplicates`, `refused_size`, `refused_full`,
+  `inconsistent`, `expired`.
+- `ReliableWriter.greet(reader)`: a HEARTBEAT directed at a reader that just matched, saying what
+  the writer holds for it — empty before the first sample. A CycloneDDS reader starts a VOLATILE
+  writer at the first HEARTBEAT it sees and drops what came before it (`ddsi_receive.c` of the
+  pinned 0.11: `gap_end_seq = lastseq + 1` on the first heartbeat); greeted first, it takes the
+  next HEARTBEAT as the ordinary one.
+- The answer to a HEARTBEAT after `R::heartbeatResponseDelay` (§ 8.4.12.2, Table 8.77 — T2 on a
+  HEARTBEAT, T5 after the delay, with what is missing then; § 8.4.2.1 makes the timing tunable):
+  a HEARTBEAT without the Final flag arms `reply_due`, and `ReliableReader.on_timer(now)` sends
+  the answer once the adapter's clock is there — the ACKNACK up to the newest number told of
+  and the NACK_FRAGs for the fragments still lacking. `HEARTBEAT_RESPONSE_DELAY_NS` is the
+  norm's default (500 ms); `ReliableReader.set_response_delay` changes it, 0 answering at once.
+  A HEARTBEAT with the Final flag set tells and asks for nothing. The delay exists because a
+  small HEARTBEAT overtakes the last datagrams of a large sample: answered at once, the reader
+  asked for fragments still on the way and CycloneDDS re-sent every one.
+- Tests (26 more, 67 in all): the three fragment kinds decoded field by field and re-encoded,
+  their validity, both byte orders, `FragmentNumberSet`; the fragment count and offsets; a
+  sample written as DATA_FRAGs in order; re-assembly in any order; a lost fragment asked for by
+  NACK_FRAG on the HEARTBEAT; the writer's answer to a NACK_FRAG and its bound; a HEARTBEAT
+  that overtakes fragments; the answer after the delay, not postponed, with what is missing
+  then, and at once without a delay; a HEARTBEAT_FRAG answered the same way; expiry and the
+  bounds of re-assembly; a GAP through a half-assembled sample; the inline QoS with the first
+  fragment; the greeting, empty before the first sample; the pre-emptive ACKNACK for a reader
+  that was sent the sample; a seeded run of random fragment losses repaired over the wire.
+
+### Changed
+- **Breaking:** `ReliableReader.on_heartbeat` takes two more arguments — `final: bool` (the
+  HEARTBEAT's Final flag) and `now: u64` (the adapter's monotonic nanoseconds) — and returns
+  nothing at once when a response delay is set; `ReliableReader.on_heartbeat_frag` takes
+  `now: u64` and arms the same answer. An adapter calls `ReliableReader.on_timer(now)` with its
+  clock and waits no longer than `reply_due` (0 when no answer is pending). `ReliableReader.take`
+  carries the new fields over.
+- A pre-emptive ACKNACK is answered with the first sample only for a reader that was sent none:
+  each reader proxy records the newest number it was sent (`ReaderProxy.sent`). A reader that
+  matched before a write is sent that write with the others, and sending the first sample again
+  to it was a retransmission every time (16 and 120 DATA_FRAGs instead of 12 and 90 for three
+  samples of 5000 and 40000 octets). What exists is told either way, with a HEARTBEAT.
+- The README describes the fragmentation API, the greeting and the response delay, and states
+  67 tests.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
@@ -66,6 +133,7 @@ All notable changes to this project are documented here. The format follows
   asked for, and answers the pre-emptive `ACKNACK` CycloneDDS and RTI write on start-up
   (§ 8.4.2.3 leaves the answer to the writer; a `HEARTBEAT` and the first sample are sent).
 
+[0.3.0]: https://github.com/mzet97/blood-rtps/releases/tag/v0.3.0
 [0.2.0]: https://github.com/mzet97/blood-rtps/releases/tag/v0.2.0
 [0.1.0]: https://github.com/mzet97/blood-rtps/releases/tag/v0.1.0
 

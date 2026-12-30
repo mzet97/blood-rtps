@@ -385,7 +385,6 @@ test "a HEARTBEAT_FRAG is answered after the response delay, with the fragments 
 }
 
 test "a HEARTBEAT_FRAG does not start the delay again while an answer is pending; a stale one arms nothing" {
-    let s = big(1, 20)
     let r = blood_rtps.ReliableReader.new(fr(2), fw(1))
     assert r.on_heartbeat(1, 2, 1, false, 3).len() == 0
     let due = r.reply_due

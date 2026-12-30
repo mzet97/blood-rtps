@@ -10,15 +10,15 @@ no FFI. No socket access lives here: the package encodes and decodes bytes.
 The wire layer is implemented and tested (the 64-byte `DATA` datagram of the DDS
 interoperability brief decoded field by field and re-encoded byte for byte), and so is the
 reliability layer as pure transitions: writer history, per-reader state, `HEARTBEAT`,
-`ACKNACK`, `GAP`, retransmission, in-order delivery above a gap — 41 tests, three of them
-seeded, one of which drives both peers over encoded datagrams with random losses.
-Fragmentation is planned. Pre-alpha: the API can change until 1.0. See
-[CHANGELOG.md](CHANGELOG.md).
+`ACKNACK`, `GAP`, retransmission, in-order delivery above a gap, and large data —
+`DATA_FRAG`, re-assembly, `HEARTBEAT_FRAG`, `NACK_FRAG` — 67 tests, four of them seeded, one
+of which drives both peers over encoded datagrams with random losses. Pre-alpha: the API can
+change until 1.0. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Install
 
 ```sh
-blood pkg add github:mzet97/blood-rtps@v0.2.0 --name blood_rtps
+blood pkg add github:mzet97/blood-rtps@v0.3.0 --name blood_rtps
 blood pkg lock
 ```
 
@@ -68,10 +68,10 @@ let bytes = blood_rtps.encode(m, .LittleEndian)?
 
 - **Identifiers as octets:** `EntityId` (3 key octets + kind, Table 9.1 and 9.2),
   `GuidPrefix`, `Guid`, `VendorId`, `ProtocolVersion`, `SequenceNumber` (strictly positive
-  64-bit split in two halves), `SequenceNumberSet` (bitmap with the base as leftmost bit,
-  at most 256 numbers), `Locator` (kind, port, 16 address octets), `Time`.
-- **Submessages:** PAD, INFO_SRC, INFO_DST, INFO_TS, INFO_REPLY, DATA, HEARTBEAT, ACKNACK,
-  GAP in both byte orders. DATA_FRAG, HEARTBEAT_FRAG and NACK_FRAG arrive with fragmentation.
+  64-bit split in two halves), `SequenceNumberSet` and `FragmentNumberSet` (bitmaps with the
+  base as leftmost bit, at most 256 numbers), `Locator` (kind, port, 16 address octets), `Time`.
+- **Submessages:** PAD, INFO_SRC, INFO_DST, INFO_TS, INFO_REPLY, DATA, DATA_FRAG, HEARTBEAT,
+  HEARTBEAT_FRAG, ACKNACK, GAP, NACK_FRAG in both byte orders.
 - **Parameter lists:** `PID_*` constants, four-octet alignment, `PID_SENTINEL`, and the two
   bits of Table 9.6: a vendor-specific or unknown parameter without the must-understand bit
   is skipped and counted; one with the bit makes its submessage invalid.
@@ -121,8 +121,11 @@ let datagram = blood_rtps.encode(m, .LittleEndian)?
 
 // The other side, per remote writer.
 let r = blood_rtps.ReliableReader.new(reader_guid, writer_guid)
-let answers = r.on_heartbeat(first_sn, last_sn, count)    // an ACKNACK: what it lacks, or a confirmation
-let (samples, r) = r.take()                               // delivered in order, once each
+let held = r.on_heartbeat(first_sn, last_sn, count, final, now_ns)  // nothing at once: an answer is armed
+let answers = r.on_timer(now_ns)   // the adapter calls this with its clock: at reply_due the
+                                   // ACKNACK for what it lacks — or a confirmation — and a
+                                   // NACK_FRAG per incomplete sample go out
+let (samples, r) = r.take()        // delivered in order, once each
 ```
 
 - `ReliableWriter.write` stores the sample (the oldest beyond the depth is dropped) and asks
@@ -133,19 +136,46 @@ let (samples, r) = r.take()                               // delivered in order,
   the ones before the number a late reader starts at, `gapStart` plus the rest in one bitmap. A
   `HEARTBEAT` follows a repair, so the reader learns at once what else exists. A pre-emptive
   `ACKNACK` — the reader has nothing and asks for nothing, the form a reader sends on start-up —
-  is answered with the first sample it can receive and a `HEARTBEAT`. An `ACKNACK` with a count
-  lower than the last accepted one, or from an unknown reader, changes nothing.
+  is answered with the first sample it can receive, but only for a reader that was sent none
+  (each proxy records the newest number it was sent: a reader that matched before a write is sent
+  that write with the others), and always with a `HEARTBEAT`. An `ACKNACK` with a count lower
+  than the last accepted one, or from an unknown reader, changes nothing. `greet(reader)` sends a
+  reader that just matched a `HEARTBEAT` directed at it, saying what the writer holds for it —
+  empty before the first sample: a CycloneDDS reader starts a VOLATILE writer at the first
+  `HEARTBEAT` it sees and drops what came before it.
   `reader_starts_from` marks a reader as one that joined after the history began: what was
   written before its first number is never sent to it — the answer to its `ACKNACK` is a `GAP` —
   which is what a `VOLATILE` writer owes a late reader (§ 2.2.3.4 of the DDS specification); the
   default is the whole history.
+- **Large data** (§ 8.4.14.1). `set_fragmentation(fragment_size, fragments_per_submessage)` makes
+  a writer cut every sample longer than `fragment_size` into `DataFrag` actions in order — as
+  many fragments a submessage as configured, the inline QoS with the first — and a sample that
+  fits stays a `Data`; `fragment(sn, first, n)` copies a range of fragments out of the history
+  entry alone, and `action_submessage` takes a `DataFrag` with exactly its fragment. The fragment
+  size is fixed for the writer and the same for every reader. On the reader `on_data_frag` takes
+  fragments in any order and any number a submessage, delivers a complete sample as a `DATA`
+  would and drops repeats; it holds at most 4 incomplete samples at once, 1 MiB each, for 30 s
+  (`set_reassembly_limits`; `expire` gives up on those whose time ran out and the next
+  `HEARTBEAT` asks for them whole), and counts every refusal in `FragStats`. A sample of which
+  some fragments are held is neither asked for nor confirmed by the `ACKNACK` — a clear bit would
+  confirm it — its missing fragments go by `NACK_FRAG` (`on_heartbeat_frag`), and
+  `on_nackfrag` answers with the missing fragments and a `HeartbeatFrag`, at most 64 to an
+  `ACKNACK`. A `GAP` drops the half-assembled sample.
+- **The answer to a `HEARTBEAT` waits for `R::heartbeatResponseDelay`** (§ 8.4.12.2, Table 8.77:
+  T2 on a `HEARTBEAT`, T5 after the delay, with what is missing then; § 8.4.2.1 makes the timing
+  tunable). A `HEARTBEAT` without the Final flag arms `reply_due` — `now + response_delay`, the
+  norm's default of 500 ms, `set_response_delay` to change it, 0 to answer at once — and
+  `on_timer(now)` sends the answer once the adapter's clock is there; a `HEARTBEAT_FRAG` arms the
+  same answer, since it follows its datagram closely and asking at once is asking for fragments
+  still on the way. An answer pending is not postponed; a `HEARTBEAT` with the Final flag set
+  tells and asks for nothing. `on_heartbeat` treats a `firstSN` beyond the next expected number
+  as "everything before it is gone".
 - `ReliableReader.on_data` delivers in order and keeps up to 256 samples received above a gap;
   a new gap is asked for at once, once, and every `HEARTBEAT` asks again or confirms. The
   `ACKNACK` it asks with (`missing`) has the next number expected as its base, a bitmap as wide
   as the range reported — at most the 256 numbers a set holds — and a set bit for each number it
   lacks; a clear bit says it is held or was ruled out by a `GAP`. Empty means everything is in
-  order. `on_heartbeat` treats a `firstSN` beyond the next expected number as "everything before
-  it is gone". `on_gap` steps over what will not come. `take` hands out the samples delivered in
+  order. `on_gap` steps over what will not come. `take` hands out the samples delivered in
   order and empties the queue. Duplicates are dropped; nothing is delivered twice. `on_change`
   offers a sample of another kind of change — a dispose or an unregister, the flags of its
   `STATUS_INFO` — and the sample keeps its kind through a gap (`Sample.kind`; `on_data` is an
@@ -163,7 +193,8 @@ with padding to four) satisfy this.
 
 ## Not yet
 
-- `DATA_FRAG`, `HEARTBEAT_FRAG`, `NACK_FRAG` and the reassembly they belong to.
+- Packing several fragments a `DATA_FRAG` on the wire is the adapter's choice; the DDS layer
+  sends one a datagram.
 - Scheduling: when to send a heartbeat, how often to ask again, and when a reader stops
   being matched are the adapter's decisions; the transitions only answer events.
 - Vendor id: this implementation announces `VENDORID_UNKNOWN` (`00 00`) until the OMG assigns
