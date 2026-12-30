@@ -87,11 +87,15 @@ pub fn fragment_offset(first: u32, fragment_size: u16) -> u64 {
 }
 
 /// The octets of `n` consecutive fragments from `first` in a sample of `sample_size`: whole
-/// fragments, and a shorter last one.
+/// fragments, a shorter last one, and nothing for a fragment that starts beyond the sample.
 pub fn fragment_len(first: u32, n: u16, fragment_size: u16, sample_size: u32) -> u64 {
-    let end = fragment_offset(first, fragment_size) + n.to_u64() * fragment_size.to_u64()
+    let offset = fragment_offset(first, fragment_size)
+    if offset >= sample_size.to_u64() {
+        return 0
+    }
+    let end = offset + n.to_u64() * fragment_size.to_u64()
     if end > sample_size.to_u64() {
-        sample_size.to_u64() - fragment_offset(first, fragment_size)
+        sample_size.to_u64() - offset
     } else {
         n.to_u64() * fragment_size.to_u64()
     }
@@ -350,6 +354,23 @@ pub fn ReliableWriter.entry(w: ReliableWriter, sn: u64) -> Option<Vec<u8>> {
     for s in w.history {
         if s.sn == sn {
             return .Some(s.payload.view_of().to_vec())
+        }
+    }
+    .None
+}
+
+/// The fragments `first ..` — `n` of them — of history entry `sn`, as a DataFrag action
+/// carries them: a copy of that byte range alone, not of the sample. None when the entry is
+/// gone or shorter than the fragment.
+pub fn ReliableWriter.fragment(w: ReliableWriter, sn: u64, first: u32, n: u16) -> Option<Vec<u8>> {
+    for s in w.history {
+        if s.sn == sn {
+            let offset = fragment_offset(first, w.fragment_size)
+            let len = fragment_len(first, n, w.fragment_size, s.payload.len().to_u32())
+            if offset + len > s.payload.len() {
+                return .None
+            }
+            return .Some(s.payload.view_of()[offset .. offset + len].to_vec())
         }
     }
     .None
@@ -1023,12 +1044,14 @@ pub fn action_submessage(a: Action, payload: [u8]) -> Result<Submessage, Error> 
                 is_final: false,
                 liveliness: false,
             },
-            // The fragments are cut out of the history entry `payload`. The inline QoS — the
-            // kind of change — travels with fragment 1 only (8.4.14.1).
+            // The fragments are cut out of the history entry `payload` — or `payload` is
+            // exactly the fragment, as `ReliableWriter.fragment` and a writer without a
+            // history hand it over. The inline QoS — the kind of change — travels with
+            // fragment 1 only (8.4.14.1).
             .DataFrag { writer, reader, sn, kind, first, n, fragment_size, sample_size } => {
                 let offset = fragment_offset(first, fragment_size)
                 let len = fragment_len(first, n, fragment_size, sample_size)
-                if offset + len > payload.len() {
+                if payload.len() != len && offset + len > payload.len() {
                     fail Error.InvalidFragment { at: offset }
                 }
                 Submessage.DataFrag {
@@ -1040,7 +1063,7 @@ pub fn action_submessage(a: Action, payload: [u8]) -> Result<Submessage, Error> 
                     fragment_size,
                     sample_size,
                     inline_qos: if first == 1 { status_qos(kind) } else { Vec.new<Parameter>() },
-                    payload: payload[offset .. offset + len],
+                    payload: if payload.len() == len { payload } else { payload[offset .. offset + len] },
                     payload_is_key: false,
                 }
             },

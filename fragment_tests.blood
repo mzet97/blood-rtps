@@ -446,7 +446,8 @@ test "a DataFrag action cuts its fragment out of the history entry; the inline Q
         .Err(_) => assert false,
     }
     // A history entry too short for the fragment is refused, not sent truncated.
-    assert blood_rtps.action_submessage(acts[2], [0, 1, 0, 0]).is_err()
+    // A buffer that is neither the history entry nor exactly the fragment is refused.
+    assert blood_rtps.action_submessage(acts[2], [0, 1, 0]).is_err()
     // HEARTBEAT_FRAG and NACK_FRAG travel too.
     let hb = blood_rtps.Action.HeartbeatFrag { writer: fw(1), reader: Option<blood_rtps.Guid>.None, sn: 1, last_fragment_num: 3, count: 2 }
     match blood_rtps.action_submessage(hb, []) {
@@ -648,4 +649,26 @@ test "over the wire, the sequence a writer sends for a large sample — DATA_FRA
     let (base, asked, _) = ack_of(confirm[0])
     assert base == 2 && asked.len() == 0
     assert facknowledge(mut w, femit(confirm, rp, w, .LittleEndian)?.view_of())?.len() == 0
+}
+
+test "ReliableWriter.fragment copies the fragment alone, and action_submessage takes it as it is" {
+    let w = blood_rtps.ReliableWriter.new(fw(1), 4)
+    w.set_fragmentation(8, 1)
+    let (_, _) = w.write(big(4, 20))
+    assert same(w.fragment(1, 3, 1) ?? Vec.new<u8>(), piece(big(4, 20), 16, 20))
+    assert same(w.fragment(1, 1, 2) ?? Vec.new<u8>(), piece(big(4, 20), 0, 16))
+    match w.fragment(2, 1, 1) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    match w.fragment(1, 4, 1) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    let a = blood_rtps.Action.DataFrag { writer: fw(1), reader: Option<blood_rtps.Guid>.None, sn: 1, kind: blood_rtps.CHANGE_ALIVE, first: 3, n: 1, fragment_size: 8, sample_size: 20 }
+    let sub = blood_rtps.action_submessage(a, piece(big(4, 20), 16, 20).view_of())?
+    match sub {
+        .DataFrag { payload, fragment_starting_num, .. } => assert fragment_starting_num == 3 && same(payload.to_vec(), piece(big(4, 20), 16, 20)),
+        _ => assert false,
+    }
 }
