@@ -390,14 +390,12 @@ pub fn SequenceNumberSet.count(s: SequenceNumberSet) -> u64 {
     n
 }
 
-/// The same members in a set of its own.
+/// The same set — base, bitmap width and members — in storage of its own. The width is part of
+/// what an ACKNACK says (a clear bit tells the writer a number is held), so it is kept.
 pub fn SequenceNumberSet.cloned(s: SequenceNumberSet) -> SequenceNumberSet {
-    let out = match SequenceNumberSet.from_base(s.base) {
-        .Some(b) => b,
-        .None => SequenceNumberSet.empty(),
-    }
-    for sn in s.items() {
-        out.insert(sn)
+    let out = SequenceNumberSet { base: s.base, num_bits: s.num_bits, words: Vec.filled<u32>(s.words.len(), 0) }
+    for i in 0..s.words.len() {
+        out.words[i] = s.words[i]
     }
     out
 }
@@ -524,14 +522,16 @@ pub fn FragmentNumberSet.count(s: FragmentNumberSet) -> u64 {
     n
 }
 
-/// The same members in a set of its own.
+/// The same set — base, bitmap width and members — in storage of its own.
 pub fn FragmentNumberSet.cloned(s: FragmentNumberSet) -> FragmentNumberSet {
     let out = match FragmentNumberSet.from_base(s.base) {
         .Some(b) => b,
         .None => FragmentNumberSet.empty(),
     }
-    for f in s.items() {
-        out.insert(f)
+    out.num_bits = s.num_bits
+    out.words = Vec.filled<u32>(s.words.len(), 0)
+    for i in 0..s.words.len() {
+        out.words[i] = s.words[i]
     }
     out
 }

@@ -1,11 +1,14 @@
 namespace blood_rtps
 
-// Reliability as pure transitions (RTPS 2.5 §§ 8.3.8.2–8.3.8.6, 9.4.5.3–9.4.5.7). A reliable
-// writer keeps a history and, per reader, what that reader has not acknowledged; a reliable
-// reader keeps, per writer, what it has received in order and what it holds above a gap. Every
-// transition is a plain function: it consumes the event, updates the state in place and returns
-// the submessages the adapter must send. Nothing here reads a socket or a clock; the adapter
-// calls `ReliableWriter.on_timer` when its heartbeat timer fires.
+// Reliability as pure transitions (RTPS 2.5 §§ 8.3.8.1–8.3.8.7, 8.3.8.12, 8.4.14.1, 9.4.5.3–
+// 9.4.5.8, 9.4.5.14). A reliable writer keeps a history and, per reader, what that reader has
+// not acknowledged; a reliable reader keeps, per writer, what it has received in order and what
+// it holds above a gap. A sample too large for one datagram is sent as DATA_FRAGs and
+// re-assembled; what is lost is asked for fragment by fragment with NACK_FRAG. Every transition
+// is a plain function: it consumes the event, updates the state in place and returns the
+// submessages the adapter must send. Nothing here reads a socket or a clock; the adapter calls
+// `ReliableWriter.on_timer` when its heartbeat timer fires and `ReliableReader.expire` when an
+// incomplete sample's time may have run out.
 
 /// The kind of a change (§ 8.2.3), as the flags of a STATUS_INFO parameter carry them
 /// (§ 9.6.4): an alive sample, a disposed instance, an unregistered instance.
@@ -26,13 +29,40 @@ pub struct Sample {
 /// `ReliableWriter.entry` and builds the submessage with `action_submessage`.
 pub enum Action {
     Data { writer: Guid, reader: Option<Guid>, sn: u64, kind: u8 }
+    /// Fragments `first ..` — `n` of them — of history entry `sn`, a sample of `sample_size`
+    /// octets cut into fragments of `fragment_size` (§ 8.4.14.1). The adapter cuts them out of
+    /// the entry with `action_submessage`.
+    DataFrag { writer: Guid, reader: Option<Guid>, sn: u64, kind: u8, first: u32, n: u16, fragment_size: u16, sample_size: u32 }
     Heartbeat { writer: Guid, reader: Option<Guid>, first_sn: u64, last_sn: u64, count: u32 }
+    /// The writer has every fragment of `sn` up to `last_fragment_num` (§ 8.3.8.7). It follows
+    /// a repair in fragments: a reader may send a NACK_FRAG only in answer to a HEARTBEAT or a
+    /// HEARTBEAT_FRAG (§ 8.4.14.1).
+    HeartbeatFrag { writer: Guid, reader: Option<Guid>, sn: u64, last_fragment_num: u32, count: u32 }
     AckNack { reader: Guid, writer: Guid, missing: SequenceNumberSet, count: u32 }
+    /// The reader lacks the fragments of `sn` that are members of `missing` (Table 8.50).
+    NackFrag { reader: Guid, writer: Guid, sn: u64, missing: FragmentNumberSet, count: u32 }
     Gap { reader: Guid, writer: Guid, gap_start: u64, irrelevant: SequenceNumberSet }
 }
 
 /// Samples a reader holds at most above a gap: the 256 numbers of one bitmap (§ 9.4.2.5).
 pub const MAX_PENDING: u64 = 256
+
+/// Fragments sent in answer to one ACKNACK or NACK_FRAG. The rest is asked for again on the
+/// HEARTBEAT_FRAG that follows: the bound on a repair that 8.4.14.1 leaves to implementations.
+pub const MAX_REXMIT_FRAGMENTS: u64 = 64
+
+/// Incomplete samples a reader re-assembles at once; the next is refused until one completes
+/// or expires, and asked for again by the next HEARTBEAT.
+pub const MAX_REASSEMBLY: u64 = 4
+
+/// The largest sample re-assembled, encapsulation header included: 1 MiB.
+pub const MAX_SAMPLE_SIZE: u32 = 1048576
+
+/// How long an incomplete sample waits for its fragments before it is dropped.
+pub const REASSEMBLY_TIMEOUT_NS: u64 = 30000000000
+
+/// Incomplete samples asked about by NACK_FRAG on one HEARTBEAT; the rest wait for the next.
+pub const MAX_NACKFRAGS_PER_HEARTBEAT: u64 = 4
 
 /// The fragments a sample of `sample_size` octets is cut into (§ 8.3.8.3):
 /// (dataSize / fragmentSize) + ((dataSize % fragmentSize) ? 1 : 0). A fragment size of 0
@@ -105,6 +135,9 @@ pub struct ReaderProxy {
     /// The first number this reader is to be sent: a reader that joined after the history
     /// began is not sent what was written before it. 0 for the whole history.
     pub from_sn: u64
+    /// The last NACK_FRAG accepted: the same count for the same number is a duplicate.
+    nackfrag_count: u32
+    nackfrag_sn: u64
 }
 
 /// A reliable writer: a bounded history and one proxy per matched reader.
@@ -117,6 +150,12 @@ pub struct ReliableWriter {
     pub last_sn: u64
     /// Count of the last HEARTBEAT sent.
     pub heartbeat_count: u32
+    /// Count of the last HEARTBEAT_FRAG sent.
+    pub heartbeat_frag_count: u32
+    /// Fragments longer than this many octets; 0 never fragments (§ 8.4.14.1).
+    fragment_size: u16
+    /// Fragments packed into one DATA_FRAG.
+    fragments_per_submessage: u16
     pub readers: Vec<ReaderProxy>
 }
 
@@ -129,8 +168,48 @@ pub fn ReliableWriter.new(writer: Guid, depth: u64) -> ReliableWriter {
         depth: d,
         last_sn: 0,
         heartbeat_count: 0,
+        heartbeat_frag_count: 0,
+        fragment_size: 0,
+        fragments_per_submessage: 1,
         readers: Vec.new<ReaderProxy>(),
     }
+}
+
+/// Fragments samples longer than `fragment_size` octets — 0 never fragments — and packs
+/// `per_submessage` fragments, at least 1, into each DATA_FRAG. The size is fixed for the
+/// writer and the same for every reader, as 8.4.14.1 requires of the data a fragment number
+/// refers to. To be set before the first sample is written.
+pub fn ReliableWriter.set_fragmentation(mut w: ReliableWriter, fragment_size: u16, per_submessage: u16) {
+    w.fragment_size = fragment_size
+    w.fragments_per_submessage = if per_submessage == 0 { 1 } else { per_submessage }
+}
+
+pub fn ReliableWriter.fragment_size(w: ReliableWriter) -> u16 {
+    w.fragment_size
+}
+
+/// Whether history entry `sn` is sent fragmented: only what does not fit one fragment
+/// (8.4.14.1: data must only be fragmented if required).
+fn is_fragmented(w: ReliableWriter, sn: u64) -> bool {
+    if w.fragment_size == 0 {
+        return false
+    }
+    for s in w.history {
+        if s.sn == sn {
+            return s.payload.len() > w.fragment_size.to_u64()
+        }
+    }
+    false
+}
+
+/// The SerializedPayload length of history entry `sn`, or 0 when it is gone.
+fn sample_size_of(w: ReliableWriter, sn: u64) -> u32 {
+    for s in w.history {
+        if s.sn == sn {
+            return s.payload.len().to_u32()
+        }
+    }
+    0
 }
 
 fn proxy_index(w: ReliableWriter, reader: Guid) -> Option<u64> {
@@ -147,7 +226,7 @@ fn proxy_index(w: ReliableWriter, reader: Guid) -> Option<u64> {
 pub fn ReliableWriter.add_reader(mut w: ReliableWriter, reader: Guid) {
     match proxy_index(w, reader) {
         .Some(_) => (),
-        .None => w.readers.push(ReaderProxy { reader, missing: set_at(w.last_sn + 1), ack_count: 0, from_sn: 0 }),
+        .None => w.readers.push(ReaderProxy { reader, missing: set_at(w.last_sn + 1), ack_count: 0, from_sn: 0, nackfrag_count: 0, nackfrag_sn: 0 }),
     }
 }
 
@@ -191,19 +270,68 @@ pub fn ReliableWriter.write(mut w: ReliableWriter, move payload: Vec<u8>) -> (u6
 }
 
 /// Stores a sample of the given kind of change, evicting the oldest beyond the depth, and
-/// returns its sequence number with what to send: the DATA for every reader, carrying the kind
-/// as STATUS_INFO when it is not an alive sample, and a HEARTBEAT telling them what exists.
+/// returns its sequence number with what to send: the DATA for every reader — or, when the
+/// sample does not fit the fragment size, its DATA_FRAGs in order (§ 8.4.14.1) — carrying the
+/// kind as STATUS_INFO when it is not an alive sample, and a HEARTBEAT telling them what exists.
 pub fn ReliableWriter.write_change(mut w: ReliableWriter, move payload: Vec<u8>, kind: u8) -> (u64, Vec<Action>) {
     let sn = w.last_sn + 1
     w.last_sn = sn
+    let fragmented = w.fragment_size != 0 && payload.len() > w.fragment_size.to_u64()
     w.history.push(Sample { sn, payload, kind })
     while w.history.len() > w.depth {
         w.history.drop_front(1)
     }
     let out: Vec<Action> = Vec.new<Action>()
-    out.push(Action.Data { writer: w.writer, reader: .None, sn, kind })
+    if fragmented {
+        // A new sample goes whole: flow control is a repair's concern (8.4.14.1).
+        out.append_move(frag_actions(w, .None, sn, 1, ALL_FRAGMENTS))
+    } else {
+        out.push(Action.Data { writer: w.writer, reader: .None, sn, kind })
+    }
     out.push(w.heartbeat(.None))
     (sn, out)
+}
+
+/// More fragments than any sample has: no bound.
+const ALL_FRAGMENTS: u64 = 4294967296
+
+/// The DATA_FRAGs that carry fragmented history entry `sn` from fragment `from` on, at most
+/// `budget` fragments: a write sends everything, a repair MAX_REXMIT_FRAGMENTS.
+fn frag_actions(w: ReliableWriter, reader: Option<Guid>, sn: u64, from: u32, budget: u64) -> Vec<Action> {
+    let out: Vec<Action> = Vec.new<Action>()
+    let sample_size = sample_size_of(w, sn)
+    let kind = history_kind(w, sn)
+    let count = fragment_count(sample_size.to_u64(), w.fragment_size)
+    let left = budget
+    let first = from
+    while first <= count && left > 0 {
+        let room = count - first + 1
+        let n = if room < w.fragments_per_submessage.to_u32() { room } else { w.fragments_per_submessage.to_u32() }
+        out.push(Action.DataFrag { writer: w.writer, reader, sn, kind, first, n: n.to_u16(), fragment_size: w.fragment_size, sample_size })
+        first += n
+        left -= n.to_u64()
+    }
+    out
+}
+
+fn heartbeat_frag(mut w: ReliableWriter, reader: Option<Guid>, sn: u64) -> Action {
+    w.heartbeat_frag_count = next_count(w.heartbeat_frag_count)
+    Action.HeartbeatFrag { writer: w.writer, reader, sn, last_fragment_num: fragment_count(sample_size_of(w, sn).to_u64(), w.fragment_size), count: w.heartbeat_frag_count }
+}
+
+/// What sends sample `sn` to `reader`: the DATA, or the DATA_FRAGs — bounded as a repair
+/// is — followed by a HEARTBEAT_FRAG, so that the reader can ask for what is still missing.
+fn send_sample(mut w: ReliableWriter, reader: Option<Guid>, sn: u64) -> Vec<Action> {
+    let out: Vec<Action> = Vec.new<Action>()
+    if is_fragmented(w, sn) {
+        out.append_move(frag_actions(w, reader, sn, 1, MAX_REXMIT_FRAGMENTS))
+        if out.len() > 0 {
+            out.push(heartbeat_frag(mut w, reader, sn))
+        }
+    } else {
+        out.push(Action.Data { writer: w.writer, reader, sn, kind: history_kind(w, sn) })
+    }
+    out
 }
 
 /// The periodic HEARTBEAT: what the adapter sends when its timer fires. Nothing before the
@@ -258,7 +386,7 @@ pub fn ReliableWriter.on_acknack(mut w: ReliableWriter, reader: Guid, reader_sn_
     let from = if first < w.readers[i].from_sn { w.readers[i].from_sn } else { first }
     if base <= 1 && bits == 0 {
         if from <= last {
-            out.push(Action.Data { writer: w.writer, reader: .Some(reader), sn: from, kind: history_kind(w, from) })
+            out.append_move(send_sample(mut w, .Some(reader), from))
         }
         out.push(w.heartbeat(.Some(reader)))
         return out
@@ -290,7 +418,9 @@ pub fn ReliableWriter.on_acknack(mut w: ReliableWriter, reader: Guid, reader_sn_
             break
         }
         if reader_sn_state.contains(SequenceNumber.from_u64(sn)) {
-            out.push(Action.Data { writer: w.writer, reader: .Some(reader), sn, kind: history_kind(w, sn) })
+            // A sample sent in fragments is answered by at most MAX_REXMIT_FRAGMENTS of them
+            // and a HEARTBEAT_FRAG; the rest is asked for again from there.
+            out.append_move(send_sample(mut w, .Some(reader), sn))
             sent = true
         }
     }
@@ -310,9 +440,87 @@ fn history_kind(w: ReliableWriter, sn: u64) -> u8 {
     CHANGE_ALIVE
 }
 
+/// Applies a reader's NACK_FRAG (§ 8.3.8.12, Table 8.50): the fragments its set names are sent
+/// again while the history holds the sample — at most MAX_REXMIT_FRAGMENTS — and a
+/// HEARTBEAT_FRAG says the writer has them all, so that the reader may ask for the rest. A
+/// sample the history no longer holds is declared irrelevant with a GAP; one that was never
+/// fragmented has nothing to repair at this level. The same count for the same number is a
+/// duplicate on a redundant path and changes nothing; an unknown reader changes nothing.
+pub fn ReliableWriter.on_nackfrag(mut w: ReliableWriter, reader: Guid, sn: u64, missing: FragmentNumberSet, count: u32) -> Vec<Action> {
+    let out: Vec<Action> = Vec.new<Action>()
+    let i = match proxy_index(w, reader) {
+        .Some(i) => i,
+        .None => return out,
+    }
+    if count == w.readers[i].nackfrag_count && sn == w.readers[i].nackfrag_sn {
+        return out
+    }
+    w.readers[i].nackfrag_count = count
+    w.readers[i].nackfrag_sn = sn
+    if !is_fragmented(w, sn) {
+        // Never fragmented, or gone: gone is a GAP, as an ACKNACK for it would get.
+        let held = sample_size_of(w, sn) != 0 || sn == 0
+        if !held && sn >= 1 && sn <= w.last_sn {
+            out.push(Action.Gap { reader, writer: w.writer, gap_start: sn, irrelevant: set_at(sn + 1) })
+        }
+        return out
+    }
+    let sample_size = sample_size_of(w, sn)
+    let kind = history_kind(w, sn)
+    let count_frags = fragment_count(sample_size.to_u64(), w.fragment_size)
+    let budget = MAX_REXMIT_FRAGMENTS
+    let sent: u64 = 0
+    for f in missing.items() {
+        if budget == 0 {
+            break
+        }
+        if f >= 1 && f <= count_frags {
+            out.push(Action.DataFrag { writer: w.writer, reader: .Some(reader), sn, kind, first: f, n: 1, fragment_size: w.fragment_size, sample_size })
+            budget -= 1
+            sent += 1
+        }
+    }
+    if sent > 0 {
+        out.push(heartbeat_frag(mut w, .Some(reader), sn))
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------------------------
 // Reader
 // ---------------------------------------------------------------------------------------------
+
+/// A sample under re-assembly (§ 8.3.8.3): what its fragments said of it, the fragments held —
+/// `have` as a bitmap in 32-bit words, fragment 1 the leftmost bit of word 0 — the sample as
+/// far as it is filled, and when it is given up.
+pub struct Part {
+    pub sn: u64
+    pub fragment_size: u16
+    pub sample_size: u32
+    /// The fragments the sample was cut into.
+    pub fragments: u32
+    pub have: Vec<u32>
+    pub data: Vec<u8>
+    pub kind: u8
+    pub expires_at: u64
+}
+
+/// What the re-assembly did, for logs and tests.
+@derive(Copy)
+pub struct FragStats {
+    /// Samples completed from fragments.
+    pub completed: u64
+    /// Fragments of samples already delivered or held, or already held in a part.
+    pub duplicates: u64
+    /// Fragments of a sample above the size limit.
+    pub refused_size: u64
+    /// Fragments of a sample that found the table full.
+    pub refused_full: u64
+    /// Fragments that disagree with the sample held under their number.
+    pub inconsistent: u64
+    /// Incomplete samples dropped at their expiry.
+    pub expired: u64
+}
 
 /// A reliable reader's state for one remote writer.
 pub struct ReliableReader {
@@ -331,10 +539,19 @@ pub struct ReliableReader {
     pub skipped: SequenceNumberSet
     /// Count of the last accepted HEARTBEAT; lower counts are stale.
     pub heartbeat_count: u32
-    /// Count of the last ACKNACK sent.
+    /// Count of the last accepted HEARTBEAT_FRAG.
+    pub heartbeat_frag_count: u32
+    /// Count of the last ACKNACK or NACK_FRAG sent.
     pub ack_count: u32
     /// Delivered in order, not yet taken.
     pub ready: Vec<Sample>
+    /// Samples whose fragments are only partly held.
+    pub parts: Vec<Part>
+    /// The limits of re-assembly: samples at once, largest sample, time to wait.
+    reassembly_limit: u64
+    sample_limit: u32
+    reassembly_timeout: u64
+    pub frag_stats: FragStats
 }
 
 pub fn ReliableReader.new(reader: Guid, writer: Guid) -> ReliableReader {
@@ -346,18 +563,123 @@ pub fn ReliableReader.new(reader: Guid, writer: Guid) -> ReliableReader {
         pending: Vec.new<Sample>(),
         skipped: set_at(1),
         heartbeat_count: 0,
+        heartbeat_frag_count: 0,
         ack_count: 0,
         ready: Vec.new<Sample>(),
+        parts: Vec.new<Part>(),
+        reassembly_limit: MAX_REASSEMBLY,
+        sample_limit: MAX_SAMPLE_SIZE,
+        reassembly_timeout: REASSEMBLY_TIMEOUT_NS,
+        frag_stats: FragStats { completed: 0, duplicates: 0, refused_size: 0, refused_full: 0, inconsistent: 0, expired: 0 },
+    }
+}
+
+/// The limits of re-assembly: incomplete samples held at once, the largest sample accepted
+/// (encapsulation header included) and how long an incomplete sample waits, in nanoseconds.
+pub fn ReliableReader.set_reassembly_limits(mut r: ReliableReader, max_samples: u64, max_sample_size: u32, timeout_ns: u64) {
+    r.reassembly_limit = max_samples
+    r.sample_limit = max_sample_size
+    r.reassembly_timeout = timeout_ns
+}
+
+/// True when fragment `f` of the part is held.
+fn part_has(p: Part, f: u32) -> bool {
+    let index = (f - 1).to_u64()
+    let w = index / 32
+    if w >= p.have.len() {
+        return false
+    }
+    (p.have[w] & (BIT31 >> (index % 32).to_u32())) != 0
+}
+
+/// Marks fragment `f` held.
+fn part_mark(mut p: Part, f: u32) {
+    let index = (f - 1).to_u64()
+    p.have[index / 32] = p.have[index / 32] | (BIT31 >> (index % 32).to_u32())
+    ()
+}
+
+/// The index of the part of sample `sn`, or the length of the table when there is none.
+fn part_index(r: ReliableReader, sn: u64) -> u64 {
+    for i in 0..r.parts.len() {
+        if r.parts[i].sn == sn {
+            return i
+        }
+    }
+    r.parts.len()
+}
+
+/// The missing fragments of a part from the first one lacking, within one bitmap of at most
+/// 256 numbers (§ 8.3.5.7): the set of a NACK_FRAG (Table 8.50). None when nothing is missing.
+fn nackfrag_set(p: Part) -> Option<FragmentNumberSet> {
+    let first: u32 = 0
+    let f: u32 = 1
+    while f <= p.fragments {
+        if !part_has(p, f) {
+            first = f
+            break
+        }
+        f += 1
+    }
+    if first == 0 {
+        return .None
+    }
+    let room = p.fragments - first + 1
+    let width = if room > FRAGMENT_NUMBER_SET_MAX_BITS { FRAGMENT_NUMBER_SET_MAX_BITS } else { room }
+    let set = match FragmentNumberSet.from_base(first) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let f = first
+    while f < first + width {
+        if !part_has(p, f) {
+            set.insert(f)
+        }
+        f += 1
+    }
+    .Some(set.resized(width))
+}
+
+/// The NACK_FRAGs that a HEARTBEAT or a HEARTBEAT_FRAG up to `sn` calls for: one per
+/// incomplete sample, in arrival order, at most MAX_NACKFRAGS_PER_HEARTBEAT — the rest wait
+/// for the next. 8.4.14.1: a NACK_FRAG is only sent in answer to one of those two.
+fn nackfrags(mut r: ReliableReader, up_to: u64) -> Vec<Action> {
+    let out: Vec<Action> = Vec.new<Action>()
+    let made: u64 = 0
+    let i = 0
+    while i < r.parts.len() && made < MAX_NACKFRAGS_PER_HEARTBEAT {
+        if r.parts[i].sn <= up_to {
+            match nackfrag_set(r.parts[i]) {
+                .Some(set) => {
+                    r.ack_count = next_count(r.ack_count)
+                    out.push(Action.NackFrag { reader: r.reader, writer: r.writer, sn: r.parts[i].sn, missing: set, count: r.ack_count })
+                    made += 1
+                },
+                .None => (),
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Drops the part of sample `sn`, if any: a GAP said it will not come.
+fn drop_part(mut r: ReliableReader, sn: u64) {
+    let i = part_index(r, sn)
+    if i < r.parts.len() {
+        r.parts.try_remove(i)
+        ()
     }
 }
 
 /// The readerSNState of an ACKNACK (§ 8.3.8.1, Table 8.40; § 9.4.2.6, Table 9.5): the base is the
 /// next number expected, the bitmap spans the numbers up to `up_to` — at most the 256 a set
 /// holds — and a set bit asks for a number the reader lacks; a clear bit says it is held or was
-/// ruled out by a GAP. Empty
-/// when everything the writer told of is in order: the confirmation. (The inverse — bits on the
-/// held numbers — is what this implementation wrote first; CycloneDDS reads it as an ACK that
-/// asks for nothing and repairs nothing.)
+/// ruled out by a GAP. A sample of which some fragments are held is neither asked for nor
+/// confirmed: 8.4.14.1 reserves a NACK for a sample of which every fragment is missing, and the
+/// missing fragments go by NACK_FRAG. Empty when everything the writer told of is in order: the
+/// confirmation. (The inverse — bits on the held numbers — is what this implementation wrote
+/// first; CycloneDDS reads it as an ACK that asks for nothing and repairs nothing.)
 pub fn ReliableReader.missing(r: ReliableReader, up_to: u64) -> SequenceNumberSet {
     let base = r.last_sn + 1
     let set = set_at(base)
@@ -368,7 +690,7 @@ pub fn ReliableReader.missing(r: ReliableReader, up_to: u64) -> SequenceNumberSe
     let width = if span > SEQUENCE_NUMBER_SET_MAX_BITS.to_u64() { SEQUENCE_NUMBER_SET_MAX_BITS.to_u64() } else { span }
     for i in 0..width {
         let sn = SequenceNumber.from_u64(base + i)
-        if !r.ahead.contains(sn) && !r.skipped.contains(sn) {
+        if !r.ahead.contains(sn) && !r.skipped.contains(sn) && part_index(r, base + i) >= r.parts.len() {
             set.insert(sn)
         }
     }
@@ -451,9 +773,11 @@ pub fn ReliableReader.on_change(mut r: ReliableReader, sn: u64, move payload: Ve
 pub fn ReliableReader.on_gap(mut r: ReliableReader, gap_start: u64, irrelevant: SequenceNumberSet) -> Vec<Action> {
     let out: Vec<Action> = Vec.new<Action>()
     if gap_start > r.last_sn {
+        drop_part(mut r, gap_start)
         r.skip(gap_start)
     }
     for sn in irrelevant.items() {
+        drop_part(mut r, sn.to_u64() ?? 0)
         r.skip(sn.to_u64() ?? 0)
     }
     deliver_waiting(mut r)
@@ -491,7 +815,135 @@ pub fn ReliableReader.on_heartbeat(mut r: ReliableReader, first_sn: u64, last_sn
         deliver_waiting(mut r)
     }
     out.push(ask(mut r, last_sn))
+    // A heartbeat may trigger both an ACKNACK and NACK_FRAGs (8.4.14.1): the fragments still
+    // lacking of the samples partly held.
+    out.append_move(nackfrags(mut r, last_sn))
     out
+}
+
+/// Offers fragments of a sample (§ 8.3.8.3): `n` consecutive ones from `first`, a byte range
+/// cut by the sender at (first - 1) * fragment_size. They are re-assembled whatever their
+/// order; a complete sample goes on as a DATA would. Repeats of fragments held are dropped.
+/// A sample above the size limit, or one finding the table full, is refused and counted — the
+/// next HEARTBEAT asks for it whole. Fragments that disagree with the sample held under the
+/// same number are refused too. `now` is the adapter's monotonic nanoseconds.
+pub fn ReliableReader.on_data_frag(mut r: ReliableReader, sn: u64, first: u32, n: u16, fragment_size: u16, sample_size: u32, kind: u8, bytes: [u8], now: u64) -> Vec<Action> {
+    let out: Vec<Action> = Vec.new<Action>()
+    if sn == 0 || sn <= r.last_sn || r.ahead.contains(SequenceNumber.from_u64(sn)) {
+        r.frag_stats.duplicates += 1
+        return out
+    }
+    if sample_size > r.sample_limit {
+        r.frag_stats.refused_size += 1
+        return out
+    }
+    let idx = part_index(r, sn)
+    if idx == r.parts.len() {
+        if r.parts.len() >= r.reassembly_limit {
+            r.frag_stats.refused_full += 1
+            return out
+        }
+        let count = fragment_count(sample_size.to_u64(), fragment_size)
+        r.parts.push(Part {
+            sn,
+            fragment_size,
+            sample_size,
+            fragments: count,
+            have: Vec.filled<u32>((count.to_u64() + 31) / 32, 0),
+            data: Vec.filled<u8>(sample_size.to_u64(), 0),
+            kind,
+            expires_at: now + r.reassembly_timeout,
+        })
+    }
+    if r.parts[idx].fragment_size != fragment_size || r.parts[idx].sample_size != sample_size {
+        r.frag_stats.inconsistent += 1
+        return out
+    }
+    let offset = fragment_offset(first, fragment_size)
+    if first == 0 || (first + n.to_u32() - 1) > r.parts[idx].fragments || offset + bytes.len() > sample_size.to_u64() {
+        r.frag_stats.inconsistent += 1
+        return out
+    }
+    let k: u64 = 0
+    while k < bytes.len() {
+        r.parts[idx].data[offset + k] = bytes[k]
+        k += 1
+    }
+    let fresh: u64 = 0
+    let f = first
+    while f < first + n.to_u32() {
+        if !part_has(r.parts[idx], f) {
+            part_mark(mut r.parts[idx], f)
+            fresh += 1
+        }
+        f += 1
+    }
+    if fresh == 0 {
+        r.frag_stats.duplicates += 1
+        return out
+    }
+    let complete = true
+    let f: u32 = 1
+    while f <= r.parts[idx].fragments {
+        if !part_has(r.parts[idx], f) {
+            complete = false
+            break
+        }
+        f += 1
+    }
+    if !complete {
+        return out
+    }
+    let part = r.parts.try_remove(idx)
+    match part {
+        .Some(p) => {
+            r.frag_stats.completed += 1
+            let held_kind = p.kind
+            out.append_move(move r.on_change(sn, move p.data, held_kind))
+        },
+        .None => (),
+    }
+    out
+}
+
+/// Applies a HEARTBEAT_FRAG (§ 8.3.8.7, Table 8.45): the writer has every fragment of `sn`
+/// up to `last_fragment_num`. A sample of which some fragments are held is asked for, with a
+/// NACK_FRAG of the ones lacking; a whole one, or one nothing was seen of, gets nothing — the
+/// ACKNACK to a HEARTBEAT asks for that one. A count lower than the last accepted one is stale.
+pub fn ReliableReader.on_heartbeat_frag(mut r: ReliableReader, sn: u64, last_fragment_num: u32, count: u32) -> Vec<Action> {
+    let out: Vec<Action> = Vec.new<Action>()
+    if count < r.heartbeat_frag_count {
+        return out
+    }
+    r.heartbeat_frag_count = count
+    let idx = part_index(r, sn)
+    if idx >= r.parts.len() {
+        return out
+    }
+    match nackfrag_set(r.parts[idx]) {
+        .Some(set) => {
+            r.ack_count = next_count(r.ack_count)
+            out.push(Action.NackFrag { reader: r.reader, writer: r.writer, sn, missing: set, count: r.ack_count })
+        },
+        .None => (),
+    }
+    out
+}
+
+/// Gives up every incomplete sample whose time ran out at `now`, and tells how many. Nothing
+/// is sent: the next HEARTBEAT finds the number missing as a whole and asks for it so.
+pub fn ReliableReader.expire(mut r: ReliableReader, now: u64) -> u64 {
+    let dropped: u64 = 0
+    let i = r.parts.len()
+    while i > 0 {
+        i -= 1
+        if r.parts[i].expires_at <= now {
+            r.parts.try_remove(i)
+            dropped += 1
+        }
+    }
+    r.frag_stats.expired += dropped
+    dropped
 }
 
 /// Hands out the samples delivered in order and empties the queue.
@@ -507,8 +959,14 @@ pub fn ReliableReader.take(move r: ReliableReader) -> (Vec<Sample>, ReliableRead
             pending: r.pending,
             skipped: r.skipped,
             heartbeat_count: r.heartbeat_count,
+            heartbeat_frag_count: r.heartbeat_frag_count,
             ack_count: r.ack_count,
             ready: Vec.new<Sample>(),
+            parts: r.parts,
+            reassembly_limit: r.reassembly_limit,
+            sample_limit: r.sample_limit,
+            reassembly_timeout: r.reassembly_timeout,
+            frag_stats: r.frag_stats,
         },
     )
 }
@@ -564,6 +1022,41 @@ pub fn action_submessage(a: Action, payload: [u8]) -> Result<Submessage, Error> 
                 count,
                 is_final: false,
                 liveliness: false,
+            },
+            // The fragments are cut out of the history entry `payload`. The inline QoS — the
+            // kind of change — travels with fragment 1 only (8.4.14.1).
+            .DataFrag { writer, reader, sn, kind, first, n, fragment_size, sample_size } => {
+                let offset = fragment_offset(first, fragment_size)
+                let len = fragment_len(first, n, fragment_size, sample_size)
+                if offset + len > payload.len() {
+                    fail Error.InvalidFragment { at: offset }
+                }
+                Submessage.DataFrag {
+                    reader_id: addressed(reader),
+                    writer_id: writer.entity_id,
+                    writer_sn: SequenceNumber.from_u64(sn),
+                    fragment_starting_num: first,
+                    fragments_in_submessage: n,
+                    fragment_size,
+                    sample_size,
+                    inline_qos: if first == 1 { status_qos(kind) } else { Vec.new<Parameter>() },
+                    payload: payload[offset .. offset + len],
+                    payload_is_key: false,
+                }
+            },
+            .HeartbeatFrag { writer, reader, sn, last_fragment_num, count } => Submessage.HeartbeatFrag {
+                reader_id: addressed(reader),
+                writer_id: writer.entity_id,
+                writer_sn: SequenceNumber.from_u64(sn),
+                last_fragment_num,
+                count,
+            },
+            .NackFrag { reader, writer, sn, missing, count } => Submessage.NackFrag {
+                reader_id: reader.entity_id,
+                writer_id: writer.entity_id,
+                writer_sn: SequenceNumber.from_u64(sn),
+                fragment_number_state: missing.cloned(),
+                count,
             },
             .AckNack { reader, writer, missing, count } => Submessage.AckNack {
                 reader_id: reader.entity_id,
