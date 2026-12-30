@@ -10,7 +10,7 @@ no FFI. No socket access lives here: the package encodes and decodes bytes.
 The wire layer is implemented and tested (the 64-byte `DATA` datagram of the DDS
 interoperability brief decoded field by field and re-encoded byte for byte), and so is the
 reliability layer as pure transitions: writer history, per-reader state, `HEARTBEAT`,
-`ACKNACK`, `GAP`, retransmission, in-order delivery above a gap — 40 tests, three of them
+`ACKNACK`, `GAP`, retransmission, in-order delivery above a gap — 41 tests, three of them
 seeded, one of which drives both peers over encoded datagrams with random losses.
 Fragmentation is planned. Pre-alpha: the API can change until 1.0. See
 [CHANGELOG.md](CHANGELOG.md).
@@ -126,24 +126,32 @@ let (samples, r) = r.take()                               // delivered in order,
 
 - `ReliableWriter.write` stores the sample (the oldest beyond the depth is dropped) and asks
   for a `DATA` to every reader followed by a `HEARTBEAT` with the first and last numbers the
-  history holds. `on_timer` is the periodic heartbeat. `on_acknack` retransmits what the reader
-  lacks and the history still has, and precedes it with a `GAP` for what it lacks and the
-  history no longer has (257 numbers per message, several messages for a long stretch). An
-  `ACKNACK` with a count lower than the last accepted one, or from an unknown reader, changes
-  nothing. `reader_starts_from` marks a reader as one that joined after the history began: what
-  was written before its first number is never sent to it — the answer to its `ACKNACK` is a
-  `GAP` — which is what a `VOLATILE` writer owes a late reader (§ 2.2.3.4 of the DDS
-  specification); the default is the whole history.
+  history holds. `on_timer` is the periodic heartbeat. `on_acknack` sends again every number the
+  reader's bitmap asks for — a set bit is a number it lacks (§ 9.4.2.6) — while the history still
+  has it, and declares the others irrelevant with a `GAP`: the ones the history no longer has and
+  the ones before the number a late reader starts at, `gapStart` plus the rest in one bitmap. A
+  `HEARTBEAT` follows a repair, so the reader learns at once what else exists. A pre-emptive
+  `ACKNACK` — the reader has nothing and asks for nothing, the form a reader sends on start-up —
+  is answered with the first sample it can receive and a `HEARTBEAT`. An `ACKNACK` with a count
+  lower than the last accepted one, or from an unknown reader, changes nothing.
+  `reader_starts_from` marks a reader as one that joined after the history began: what was
+  written before its first number is never sent to it — the answer to its `ACKNACK` is a `GAP` —
+  which is what a `VOLATILE` writer owes a late reader (§ 2.2.3.4 of the DDS specification); the
+  default is the whole history.
 - `ReliableReader.on_data` delivers in order and keeps up to 256 samples received above a gap;
-  a new gap is asked for at once, once, and every `HEARTBEAT` asks again or confirms.
-  `on_heartbeat` treats a `firstSN` beyond the next expected number as "everything before it
-  is gone". `on_gap` steps over what will not come. `take` hands out the samples delivered in
+  a new gap is asked for at once, once, and every `HEARTBEAT` asks again or confirms. The
+  `ACKNACK` it asks with (`missing`) has the next number expected as its base, a bitmap as wide
+  as the range reported — at most the 256 numbers a set holds — and a set bit for each number it
+  lacks; a clear bit says it is held or was ruled out by a `GAP`. Empty means everything is in
+  order. `on_heartbeat` treats a `firstSN` beyond the next expected number as "everything before
+  it is gone". `on_gap` steps over what will not come. `take` hands out the samples delivered in
   order and empties the queue. Duplicates are dropped; nothing is delivered twice. `on_change`
   offers a sample of another kind of change — a dispose or an unregister, the flags of its
   `STATUS_INFO` — and the sample keeps its kind through a gap (`Sample.kind`; `on_data` is an
   alive sample). `ReliableWriter.write_change` stores a sample of another kind and sends it as a
   `DATA` with `STATUS_INFO` in its inline QoS; `write` stores an alive sample. A `Data` action
-  carries the kind of its change.
+  carries the kind of its change. `SequenceNumberSet.resized` gives a set a bitmap of a given
+  length, which is how the reader makes its bitmap as wide as the range it reports on.
 - `action_submessage` turns an `Action` into the `Submessage` that carries it; the payload of
   a `Data` action is lent by the caller.
 

@@ -194,10 +194,13 @@ pub fn ReliableWriter.entry(w: ReliableWriter, sn: u64) -> Option<Vec<u8>> {
     .None
 }
 
-/// Applies a reader's ACKNACK. A stale count (lower than the last accepted one) or an unknown
-/// reader changes nothing. Returns a retransmission for every number the reader lacks and the
-/// history still holds, preceded by a GAP for what it lacks and the history no longer has
-/// (§ 8.3.8.4): gapStart plus a 256-bit bitmap per message, so a long stretch needs several.
+/// Applies a reader's ACKNACK (§ 8.3.8.4): every number its bitmap asks for is sent again while
+/// the history holds it; the ones it no longer holds, or that lie before the number the reader
+/// starts at, are declared irrelevant with a GAP — gapStart and the others in one bitmap. A
+/// HEARTBEAT follows a repair, so the reader learns at once what else exists. A pre-emptive
+/// ACKNACK — the reader has nothing and asks for nothing, the form a reader sends on start-up —
+/// is answered with the first sample it can receive and a HEARTBEAT. A stale count (lower than
+/// the last accepted one) or an unknown reader changes nothing.
 pub fn ReliableWriter.on_acknack(mut w: ReliableWriter, reader: Guid, reader_sn_state: SequenceNumberSet, count: u32) -> Vec<Action> {
     let out: Vec<Action> = Vec.new<Action>()
     let i = match proxy_index(w, reader) {
@@ -209,38 +212,56 @@ pub fn ReliableWriter.on_acknack(mut w: ReliableWriter, reader: Guid, reader_sn_
     }
     w.readers[i].missing = reader_sn_state.cloned()
     w.readers[i].ack_count = count
-    let base = match reader_sn_state.base().to_u64() {
-        .Some(b) => b,
-        .None => return out,
-    }
     let first = w.first_sn()
     let last = w.last_sn
-    if base > last || first == 0 {
+    if first == 0 {
         return out
     }
-    // Below the history, or before the number the reader starts at, only what the reader has
-    // not got is irrelevant.
-    let held = if base < first { first } else { base }
-    let from = if held < w.readers[i].from_sn { w.readers[i].from_sn } else { held }
-    let gap_at = base
-    while gap_at < from {
-        let irrelevant = set_at(gap_at + 1)
-        let top = gap_at + 1 + SEQUENCE_NUMBER_SET_MAX_BITS.to_u64()
-        if top > from {
-            top = from
+    let base = reader_sn_state.base().to_u64() ?? 0
+    let bits = reader_sn_state.num_bits().to_u64()
+    // From where this reader is sent: below the history, or before the number it starts at,
+    // nothing goes.
+    let from = if first < w.readers[i].from_sn { w.readers[i].from_sn } else { first }
+    if base <= 1 && bits == 0 {
+        if from <= last {
+            out.push(Action.Data { writer: w.writer, reader: .Some(reader), sn: from, kind: history_kind(w, from) })
         }
-        for sn in (gap_at + 1)..top {
-            if !reader_sn_state.contains(SequenceNumber.from_u64(sn)) {
+        out.push(w.heartbeat(.Some(reader)))
+        return out
+    }
+    if base > last || bits == 0 {
+        return out
+    }
+    let end = base + bits
+    // The first number asked for that will not be sent, and the rest of those after it.
+    let gap_start: u64 = 0
+    for sn in base..end {
+        if sn < from && reader_sn_state.contains(SequenceNumber.from_u64(sn)) {
+            gap_start = sn
+            break
+        }
+    }
+    if gap_start != 0 {
+        let irrelevant = set_at(gap_start + 1)
+        for sn in (gap_start + 1)..end {
+            if sn < from && reader_sn_state.contains(SequenceNumber.from_u64(sn)) {
                 irrelevant.insert(SequenceNumber.from_u64(sn))
             }
         }
-        out.push(Action.Gap { reader, writer: w.writer, gap_start: gap_at, irrelevant })
-        gap_at = top
+        out.push(Action.Gap { reader, writer: w.writer, gap_start, irrelevant })
     }
+    let sent = false
     for sn in from..(last + 1) {
-        if !reader_sn_state.contains(SequenceNumber.from_u64(sn)) {
-            out.push(Action.Data { writer: w.writer, reader: .Some(reader), sn, kind: history_kind(w, sn) })
+        if sn >= end {
+            break
         }
+        if reader_sn_state.contains(SequenceNumber.from_u64(sn)) {
+            out.push(Action.Data { writer: w.writer, reader: .Some(reader), sn, kind: history_kind(w, sn) })
+            sent = true
+        }
+    }
+    if gap_start != 0 || sent {
+        out.push(w.heartbeat(.Some(reader)))
     }
     out
 }
@@ -296,17 +317,27 @@ pub fn ReliableReader.new(reader: Guid, writer: Guid) -> ReliableReader {
     }
 }
 
-/// The readerSNState of an ACKNACK (§ 8.3.8.4): base = the next number expected, bitmap = the
-/// ones up to `up_to` that are already held.
+/// The readerSNState of an ACKNACK (§ 8.3.8.4, § 9.4.2.6): the base is the next number expected,
+/// the bitmap spans the numbers up to `up_to` — at most the 256 a set holds — and a set bit asks
+/// for a number the reader lacks; a clear bit says it is held or was ruled out by a GAP. Empty
+/// when everything the writer told of is in order: the confirmation. (The inverse — bits on the
+/// held numbers — is what this implementation wrote first; CycloneDDS reads it as an ACK that
+/// asks for nothing and repairs nothing.)
 pub fn ReliableReader.missing(r: ReliableReader, up_to: u64) -> SequenceNumberSet {
-    let set = set_at(r.last_sn + 1)
-    for sn in r.ahead.items() {
-        let n = sn.to_u64() ?? 0
-        if n <= up_to {
+    let base = r.last_sn + 1
+    let set = set_at(base)
+    if up_to < base {
+        return set
+    }
+    let span = up_to + 1 - base
+    let width = if span > SEQUENCE_NUMBER_SET_MAX_BITS.to_u64() { SEQUENCE_NUMBER_SET_MAX_BITS.to_u64() } else { span }
+    for i in 0..width {
+        let sn = SequenceNumber.from_u64(base + i)
+        if !r.ahead.contains(sn) && !r.skipped.contains(sn) {
             set.insert(sn)
         }
     }
-    set
+    set.resized(width.to_u32())
 }
 
 fn ask(mut r: ReliableReader, up_to: u64) -> Action {

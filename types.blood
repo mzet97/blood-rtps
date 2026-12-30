@@ -351,6 +351,21 @@ pub fn SequenceNumberSet.is_empty(s: SequenceNumberSet) -> bool {
     true
 }
 
+/// The same members in a bitmap of `num_bits` bits, at most SEQUENCE_NUMBER_SET_MAX_BITS: zero
+/// words extend it, and members beyond are dropped. An ACKNACK's bitmap is as long as the range
+/// the reader reports on, so that a clear bit can say "held" up to its last number.
+pub fn SequenceNumberSet.resized(s: SequenceNumberSet, num_bits: u32) -> SequenceNumberSet {
+    let n = if num_bits > SEQUENCE_NUMBER_SET_MAX_BITS { SEQUENCE_NUMBER_SET_MAX_BITS } else { num_bits }
+    let out = SequenceNumberSet { base: s.base, num_bits: n, words: Vec.filled<u32>((n.to_u64() + 31) / 32, 0) }
+    let b = s.base.to_u64() ?? 0
+    for sn in s.items() {
+        if (sn.to_u64() ?? 0) - b < n.to_u64() {
+            out.insert(sn)
+        }
+    }
+    out
+}
+
 /// The members, in increasing order.
 pub fn SequenceNumberSet.items(s: SequenceNumberSet) -> Vec<SequenceNumber> {
     let out: Vec<SequenceNumber> = Vec.new<SequenceNumber>()
