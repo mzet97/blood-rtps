@@ -17,12 +17,15 @@ All notable changes to this project are documented here. The format follows
 - `SequenceNumberSet.cloned`: the same members in a set of its own.
 - `ReliableWriter.reader_starts_from`: a reader that joined after the history began is sent
   nothing from before the number it starts at; its `ACKNACK` is answered with a `GAP`.
-- `ReliableReader.on_change` and `Sample.kind`: a sample carries the kind of its change
-  (`CHANGE_ALIVE`, `CHANGE_DISPOSE`, `CHANGE_UNREGISTER`), kept through a gap.
-- Tests (14): the reader that loses the first sample and gets the repair after `ACKNACK` and
+- `ReliableReader.on_change`, `ReliableWriter.write_change` and `Sample.kind`: a sample carries
+  the kind of its change (`CHANGE_ALIVE`, `CHANGE_DISPOSE`, `CHANGE_UNREGISTER`), kept through
+  a gap, and a `DATA` says it in its inline QoS (`STATUS_INFO`) when it is not an alive sample;
+  a `Data` action carries the kind.
+- Tests (15): the reader that loses the first sample and gets the repair after `ACKNACK` and
   `HEARTBEAT`; out-of-order holding and in-order delivery; stale and unknown `ACKNACK`s; `GAP`
   for what left the history, one message and several; the late reader; the reader that starts
-  after the history began; a withdrawal held above a gap keeping its kind; the 256-sample
+  after the history began; a withdrawal held above a gap keeping its kind; a withdrawal on the
+  wire as a `DATA` with `STATUS_INFO`; the 256-sample
   window; a `firstSN` beyond the next expected; nothing
   before the first sample; every action encoded, decoded and driving the peer in both byte
   orders; and a seeded run of random datagram losses repaired over the wire in order, nothing

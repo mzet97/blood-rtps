@@ -10,7 +10,7 @@ no FFI. No socket access lives here: the package encodes and decodes bytes.
 The wire layer is implemented and tested (the 64-byte `DATA` datagram of the DDS
 interoperability brief decoded field by field and re-encoded byte for byte), and so is the
 reliability layer as pure transitions: writer history, per-reader state, `HEARTBEAT`,
-`ACKNACK`, `GAP`, retransmission, in-order delivery above a gap — 39 tests, three of them
+`ACKNACK`, `GAP`, retransmission, in-order delivery above a gap — 40 tests, three of them
 seeded, one of which drives both peers over encoded datagrams with random losses.
 Fragmentation is planned. Pre-alpha: the API can change until 1.0. See
 [CHANGELOG.md](CHANGELOG.md).
@@ -139,7 +139,9 @@ let (samples, r) = r.take()                               // delivered in order,
   order and empties the queue. Duplicates are dropped; nothing is delivered twice. `on_change`
   offers a sample of another kind of change — a dispose or an unregister, the flags of its
   `STATUS_INFO` — and the sample keeps its kind through a gap (`Sample.kind`; `on_data` is an
-  alive sample).
+  alive sample). `ReliableWriter.write_change` stores a sample of another kind and sends it as a
+  `DATA` with `STATUS_INFO` in its inline QoS; `write` stores an alive sample. A `Data` action
+  carries the kind of its change.
 - `action_submessage` turns an `Action` into the `Submessage` that carries it; the payload of
   a `Data` action is lent by the caller.
 

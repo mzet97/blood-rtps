@@ -25,7 +25,7 @@ pub struct Sample {
 /// (readerId ENTITYID_UNKNOWN). For a Data action the adapter fetches the payload with
 /// `ReliableWriter.entry` and builds the submessage with `action_submessage`.
 pub enum Action {
-    Data { writer: Guid, reader: Option<Guid>, sn: u64 }
+    Data { writer: Guid, reader: Option<Guid>, sn: u64, kind: u8 }
     Heartbeat { writer: Guid, reader: Option<Guid>, first_sn: u64, last_sn: u64, count: u32 }
     AckNack { reader: Guid, writer: Guid, missing: SequenceNumberSet, count: u32 }
     Gap { reader: Guid, writer: Guid, gap_start: u64, irrelevant: SequenceNumberSet }
@@ -152,17 +152,23 @@ fn ReliableWriter.heartbeat(mut w: ReliableWriter, reader: Option<Guid>) -> Acti
     Action.Heartbeat { writer: w.writer, reader, first_sn: w.first_sn(), last_sn: w.last_sn, count: w.heartbeat_count }
 }
 
-/// Stores a sample, evicting the oldest beyond the depth, and returns its sequence number
-/// with what to send: the DATA for every reader and a HEARTBEAT telling them what exists.
+/// Stores an alive sample; see .
 pub fn ReliableWriter.write(mut w: ReliableWriter, move payload: Vec<u8>) -> (u64, Vec<Action>) {
+    ReliableWriter.write_change(mut w, payload, CHANGE_ALIVE)
+}
+
+/// Stores a sample of the given kind of change, evicting the oldest beyond the depth, and
+/// returns its sequence number with what to send: the DATA for every reader, carrying the kind
+/// as STATUS_INFO when it is not an alive sample, and a HEARTBEAT telling them what exists.
+pub fn ReliableWriter.write_change(mut w: ReliableWriter, move payload: Vec<u8>, kind: u8) -> (u64, Vec<Action>) {
     let sn = w.last_sn + 1
     w.last_sn = sn
-    w.history.push(Sample { sn, payload, kind: CHANGE_ALIVE })
+    w.history.push(Sample { sn, payload, kind })
     while w.history.len() > w.depth {
         w.history.drop_front(1)
     }
     let out: Vec<Action> = Vec.new<Action>()
-    out.push(Action.Data { writer: w.writer, reader: .None, sn })
+    out.push(Action.Data { writer: w.writer, reader: .None, sn, kind })
     out.push(w.heartbeat(.None))
     (sn, out)
 }
@@ -233,10 +239,20 @@ pub fn ReliableWriter.on_acknack(mut w: ReliableWriter, reader: Guid, reader_sn_
     }
     for sn in from..(last + 1) {
         if !reader_sn_state.contains(SequenceNumber.from_u64(sn)) {
-            out.push(Action.Data { writer: w.writer, reader: .Some(reader), sn })
+            out.push(Action.Data { writer: w.writer, reader: .Some(reader), sn, kind: history_kind(w, sn) })
         }
     }
     out
+}
+
+/// The kind of change of history entry `sn`; an alive sample when it is gone.
+fn history_kind(w: ReliableWriter, sn: u64) -> u8 {
+    for s in w.history {
+        if s.sn == sn {
+            return s.kind
+        }
+    }
+    CHANGE_ALIVE
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -435,6 +451,17 @@ pub fn ReliableReader.take(move r: ReliableReader) -> (Vec<Sample>, ReliableRead
 // The wire
 // ---------------------------------------------------------------------------------------------
 
+/// The inline QoS that says what kind of change a DATA carries: nothing for an alive sample,
+/// STATUS_INFO with its flags otherwise (§ 9.6.4).
+fn status_qos(kind: u8) -> Vec<Parameter> {
+    let out: Vec<Parameter> = Vec.new<Parameter>()
+    if kind != CHANGE_ALIVE {
+        let v: Vec<u8> = [kind]
+        out.push(Parameter { id: PID_STATUS_INFO, value: v })
+    }
+    out
+}
+
 fn addressed(reader: Option<Guid>) -> EntityId {
     match reader {
         .Some(g) => g.entity_id,
@@ -449,7 +476,7 @@ fn addressed(reader: Option<Guid>) -> EntityId {
 pub fn action_submessage(a: Action, payload: [u8]) -> Result<Submessage, Error> {
     let sub: Result<Submessage, Error> = try {
         match a {
-            .Data { writer, reader, sn } => {
+            .Data { writer, reader, sn, kind } => {
                 let p = match SerializedPayload.new(payload) {
                     .Some(p) => p,
                     .None => fail Error.InvalidPayload { at: 0, len: payload.len() },
@@ -458,7 +485,7 @@ pub fn action_submessage(a: Action, payload: [u8]) -> Result<Submessage, Error> 
                     reader_id: addressed(reader),
                     writer_id: writer.entity_id,
                     writer_sn: SequenceNumber.from_u64(sn),
-                    inline_qos: Vec.new<Parameter>(),
+                    inline_qos: status_qos(kind),
                     payload: .Some(p),
                     payload_is_key: false,
                 }

@@ -521,13 +521,23 @@ fn decoded(data: [u8]) -> blood_rtps.Message fails { blood_rtps.Error } {
     m
 }
 
+/// The kind of change a DATA says in its inline QoS: alive unless STATUS_INFO states otherwise.
+fn inline_kind(inline_qos: Vec<blood_rtps.Parameter>) -> u8 {
+    for q in inline_qos {
+        if q.id == blood_rtps.PID_STATUS_INFO && q.value.len() >= 1 {
+            return q.value[0]
+        }
+    }
+    blood_rtps.CHANGE_ALIVE
+}
+
 /// The reader's side of the wire: applies every submessage of a datagram.
 fn receive(mut r: blood_rtps.ReliableReader, data: [u8]) -> Vec<blood_rtps.Action> fails { blood_rtps.Error } {
     let m = decoded(data)?
     let out: Vec<blood_rtps.Action> = Vec.new<blood_rtps.Action>()
     for i in 0..m.submessages.len() {
         match m.submessages[i] {
-            .Data { writer_sn, payload: .Some(pl), .. } => out.append_move(move r.on_data(writer_sn.to_u64() ?? 0, pl.bytes.to_vec())),
+            .Data { writer_sn, inline_qos, payload: .Some(pl), .. } => out.append_move(move r.on_change(writer_sn.to_u64() ?? 0, pl.bytes.to_vec(), inline_kind(inline_qos))),
             .Heartbeat { first_sn, last_sn, count, .. } => out.append_move(move r.on_heartbeat(first_sn.to_u64() ?? 0, last_sn.to_u64() ?? 0, count)),
             .Gap { gap_start, gap_list, .. } => out.append_move(move r.on_gap(gap_start.to_u64() ?? 0, gap_list)),
             _ => assert false,
@@ -624,7 +634,7 @@ test "actions travel as submessages: encoded, decoded, and they drive the peer (
 }
 
 test "a Data action needs the encapsulation header" {
-    let a = blood_rtps.Action.Data { writer: writer_guid(1), reader: .None, sn: 1 }
+    let a = blood_rtps.Action.Data { writer: writer_guid(1), reader: .None, sn: 1, kind: blood_rtps.CHANGE_ALIVE }
     let short = blood_rtps.action_submessage(a, [1, 2, 3])
     assert short.is_err()
 }
@@ -668,3 +678,35 @@ test "random datagram losses are repaired in order over the wire and nothing is 
     assert is_sns(sns_of(got), count_to(n))
 }
 
+
+test "a withdrawal the writer keeps is a DATA with STATUS_INFO; an alive sample carries no inline QoS" {
+    let w = blood_rtps.ReliableWriter.new(writer_guid(1), 4)
+    let (sn, actions) = w.write_change(payload(7), blood_rtps.CHANGE_DISPOSE)
+    assert sn == 1
+    let bytes = emit(actions, writer_guid(1).prefix, w, blood_rtps.Endianness.LittleEndian)?
+    let m = decoded(bytes.view_of())?
+    assert m.submessages.len() == 2
+    match m.submessages[0] {
+        .Data { writer_sn, inline_qos, .. } => {
+            assert (writer_sn.to_u64() ?? 0) == 1
+            assert inline_qos.len() == 1 && inline_qos[0].id == blood_rtps.PID_STATUS_INFO
+            let v = inline_qos[0].value
+            // The length is padded to four octets (§ 9.4.2.11); the flags come first.
+            assert v.len() == 4 && v[0] == blood_rtps.CHANGE_DISPOSE
+        },
+        _ => assert false,
+    }
+    // The reader keeps the kind.
+    let r = blood_rtps.ReliableReader.new(reader_guid(2), writer_guid(1))
+    receive(mut r, bytes.view_of())?
+    let (samples, _) = r.take()
+    assert samples.len() == 1 && samples[0].kind == blood_rtps.CHANGE_DISPOSE && is_sample(samples[0].payload, 7)
+    // An alive sample carries no inline QoS.
+    let (_, acts) = w.write(payload(8))
+    let plain = emit(acts, writer_guid(1).prefix, w, blood_rtps.Endianness.LittleEndian)?
+    let pm = decoded(plain.view_of())?
+    match pm.submessages[0] {
+        .Data { inline_qos, .. } => assert inline_qos.len() == 0,
+        _ => assert false,
+    }
+}
