@@ -81,6 +81,13 @@ pub fn EntityId.user_index(e: EntityId) -> Option<u16> {
     .Some(e.key[1].to_u16() * 256 + e.key[2].to_u16())
 }
 
+/// True for the two user kinds that have a key (Table 9.1: 0x02 a writer, 0x07 a reader). The
+/// register, dispose and unregister operations have no effect for a NO_KEY writer (§ 8.2.10.1);
+/// CycloneDDS matches a keyed endpoint only with a keyed one, and so does this library.
+pub fn EntityId.is_keyed(e: EntityId) -> bool {
+    e.kind == USER_WRITER_WITH_KEY || e.kind == USER_READER_WITH_KEY
+}
+
 /// True for the built-in kinds 0xc0..0xff.
 pub fn EntityId.is_builtin(e: EntityId) -> bool {
     (e.kind & 0xc0) == 0xc0

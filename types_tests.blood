@@ -37,7 +37,11 @@ test "predefined EntityIds carry the key octets and kinds of Table 9.2" {
     let w = blood_rtps.EntityId.user(257, blood_rtps.USER_WRITER_NO_KEY)
     assert std.bytes.eq(blood_rtps.EntityId.bytes(w), [0, 1, 1, 0x03])
     assert w.user_index() == .Some(257)
-    assert !w.is_builtin()
+    assert !w.is_builtin() && !w.is_keyed()
+    assert blood_rtps.EntityId.user(2, blood_rtps.USER_WRITER_WITH_KEY).is_keyed()
+    assert blood_rtps.EntityId.user(3, blood_rtps.USER_READER_WITH_KEY).is_keyed()
+    assert !blood_rtps.EntityId.user(3, blood_rtps.USER_READER_NO_KEY).is_keyed()
+    assert !blood_rtps.ENTITYID_SEDP_BUILTIN_PUBLICATIONS_WRITER.is_keyed()
     assert blood_rtps.ENTITYID_SPDP_BUILTIN_PARTICIPANT_WRITER.is_builtin()
     assert blood_rtps.ENTITYID_SPDP_BUILTIN_PARTICIPANT_WRITER.user_index() == .None
     assert w.text() == "00010103"
