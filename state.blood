@@ -638,7 +638,7 @@ pub struct ReliableReader {
     /// When the answer a HEARTBEAT calls for is due, in the adapter's nanoseconds; 0 when
     /// none is pending. The adapter waits no longer than this and calls `on_timer` there.
     pub reply_due: u64
-    /// The newest number a HEARTBEAT told of: the answer covers everything up to it.
+    /// The newest number a HEARTBEAT or a HEARTBEAT_FRAG told of: the answer covers everything up to it.
     announced: u64
     /// R::heartbeatResponseDelay; 0 answers a HEARTBEAT at once.
     response_delay: u64
@@ -904,9 +904,9 @@ fn ReliableReader.skip(mut r: ReliableReader, sn: u64) {
     ()
 }
 
-/// The answer a HEARTBEAT calls for, with what is missing now: the ACKNACK up to the newest
-/// number a HEARTBEAT told of, and — 8.4.14.1: a HEARTBEAT may trigger both — a NACK_FRAG for
-/// the fragments still lacking of each sample partly held.
+/// The answer a HEARTBEAT or a HEARTBEAT_FRAG calls for, with what is missing now: the ACKNACK
+/// up to the newest number told of, and — 8.4.14.1: a HEARTBEAT may trigger both — a NACK_FRAG
+/// for the fragments still lacking of each sample partly held.
 fn reply(mut r: ReliableReader) -> Vec<Action> {
     let out: Vec<Action> = Vec.new<Action>()
     out.push(ask(mut r, r.announced))
@@ -1044,26 +1044,28 @@ pub fn ReliableReader.on_data_frag(mut r: ReliableReader, sn: u64, first: u32, n
     out
 }
 
-/// Applies a HEARTBEAT_FRAG (§ 8.3.8.7, Table 8.45): the writer has every fragment of `sn`
-/// up to `last_fragment_num`. A sample of which some fragments are held is asked for, with a
-/// NACK_FRAG of the ones lacking; a whole one, or one nothing was seen of, gets nothing — the
-/// ACKNACK to a HEARTBEAT asks for that one. A count lower than the last accepted one is stale.
-pub fn ReliableReader.on_heartbeat_frag(mut r: ReliableReader, sn: u64, last_fragment_num: u32, count: u32) -> Vec<Action> {
+/// Applies a HEARTBEAT_FRAG (§ 8.3.8.7, Table 8.45): the writer has every fragment of `sn` up
+/// to `last_fragment_num`. It has no Final flag, so it always asks for an answer, and the answer
+/// is the one a HEARTBEAT gets (T5): the ACKNACK for what is lacking up to the newest number
+/// told of — a sample nothing was seen of is asked for whole — and a NACK_FRAG for the
+/// fragments still lacking of each sample partly held. It goes at once when there is no
+/// response delay, else after it, once armed: a HEARTBEAT_FRAG follows the datagram it tells
+/// of closely, and asking at once is asking for fragments still on the way. A count lower than
+/// the last accepted one is stale.
+pub fn ReliableReader.on_heartbeat_frag(mut r: ReliableReader, sn: u64, last_fragment_num: u32, count: u32, now: u64) -> Vec<Action> {
     let out: Vec<Action> = Vec.new<Action>()
     if count < r.heartbeat_frag_count {
         return out
     }
     r.heartbeat_frag_count = count
-    let idx = part_index(r, sn)
-    if idx >= r.parts.len() {
-        return out
+    if sn > r.announced {
+        r.announced = sn
     }
-    match nackfrag_set(r.parts[idx]) {
-        .Some(set) => {
-            r.ack_count = next_count(r.ack_count)
-            out.push(Action.NackFrag { reader: r.reader, writer: r.writer, sn, missing: set, count: r.ack_count })
-        },
-        .None => (),
+    if r.response_delay == 0 {
+        return reply(mut r)
+    }
+    if r.reply_due == 0 {
+        r.reply_due = now + r.response_delay
     }
     out
 }

@@ -324,21 +324,80 @@ fn is_that_reader(a: Option<blood_rtps.Guid>, g: blood_rtps.Guid) -> bool {
     }
 }
 
-test "a HEARTBEAT_FRAG is answered with NACK_FRAG while fragments are missing, and with nothing once the sample is whole" {
+test "a HEARTBEAT_FRAG is answered the way a HEARTBEAT is: the NACK_FRAG for the fragments still lacking, a sample unseen asked for whole" {
     let s = big(1, 20)
     let r = blood_rtps.ReliableReader.new(fr(2), fw(1))
+    r.set_response_delay(0)
     r.on_data_frag(1, 1, 1, 8, 20, blood_rtps.CHANGE_ALIVE, piece(s, 0, 8), 0)
-    let acts = r.on_heartbeat_frag(1, 3, 5)
-    assert acts.len() == 1
-    let (sn, lacks, count) = nackfrag_of(acts[0])
-    assert sn == 1 && is_frags(lacks, [2, 3]) && count == 1
+    let acts = r.on_heartbeat_frag(1, 3, 5, 0)
+    // 8.4.14.1: the ACKNACK neither asks for the sample nor confirms it; the NACK_FRAG asks for
+    // the fragments — the same answer a HEARTBEAT gets, since the HEARTBEAT_FRAG tells of the sample.
+    assert acts.len() == 2
+    let (base, asked, count) = ack_of(acts[0])
+    assert base == 1 && asked.len() == 0 && count == 1
+    match acts[0] {
+        .AckNack { missing, .. } => assert missing.num_bits() == 1,
+        _ => assert false,
+    }
+    let (sn, lacks, ncount) = nackfrag_of(acts[1])
+    assert sn == 1 && is_frags(lacks, [2, 3]) && ncount == 2
     // A count lower than the last accepted one is stale.
-    assert r.on_heartbeat_frag(1, 3, 4).len() == 0
-    // Of a sample nothing was seen of there is nothing to say: its ACKNACK to a HEARTBEAT asks for it.
-    assert r.on_heartbeat_frag(2, 3, 6).len() == 0
+    assert r.on_heartbeat_frag(1, 3, 4, 1).len() == 0
+    // A sample nothing was seen of is asked for whole, by the ACKNACK of the answer — and the
+    // fragments still lacking of the first one are asked for again by its NACK_FRAG.
+    let unseen = r.on_heartbeat_frag(2, 3, 6, 1)
+    assert unseen.len() == 2
+    let (base2, asked2, _) = ack_of(unseen[0])
+    assert base2 == 1 && asked2.len() == 1 && asked2[0] == 2
+    let (sn1, lacks1, _) = nackfrag_of(unseen[1])
+    assert sn1 == 1 && is_frags(lacks1, [2, 3])
+    // Once the sample is whole there is nothing to ask for it: the answer confirms it.
     r.on_data_frag(1, 2, 2, 8, 20, blood_rtps.CHANGE_ALIVE, piece(s, 8, 20), 1)
-    let whole = r.on_heartbeat_frag(1, 3, 7)
-    assert whole.len() == 0 && r.ready.len() == 1
+    let whole = r.on_heartbeat_frag(1, 3, 7, 1)
+    assert whole.len() == 1 && r.ready.len() == 1
+    let (base3, asked3, _) = ack_of(whole[0])
+    assert base3 == 2 && asked3.len() == 1 && asked3[0] == 2
+}
+
+test "a HEARTBEAT_FRAG is answered after the response delay, with the fragments still missing then" {
+    let s = big(1, 20)
+    let r = blood_rtps.ReliableReader.new(fr(2), fw(1))
+    // The first datagram of a large sample, and the HEARTBEAT_FRAG right behind it: nothing
+    // goes out at once — the datagrams it tells of may still be on the way.
+    r.on_data_frag(1, 1, 1, 8, 20, blood_rtps.CHANGE_ALIVE, piece(s, 0, 8), 0)
+    assert r.on_heartbeat_frag(1, 3, 5, 1).len() == 0
+    assert r.reply_due == 1 + blood_rtps.HEARTBEAT_RESPONSE_DELAY_NS
+    // The rest arrives within the delay: the answer is the confirmation alone.
+    r.on_data_frag(1, 2, 2, 8, 20, blood_rtps.CHANGE_ALIVE, piece(s, 8, 20), 2)
+    let late = r.on_timer(1 + blood_rtps.HEARTBEAT_RESPONSE_DELAY_NS)
+    assert late.len() == 1 && r.ready.len() == 1
+    let (base, asked, _) = ack_of(late[0])
+    assert base == 2 && asked.len() == 0
+    // A fragment really lost is asked for — by the NACK_FRAG of the answer, not before the delay.
+    let t = big(2, 20)
+    r.on_data_frag(2, 1, 1, 8, 20, blood_rtps.CHANGE_ALIVE, piece(t, 0, 8), 3)
+    assert r.on_heartbeat_frag(2, 3, 6, 3).len() == 0
+    assert r.on_timer(3 + blood_rtps.HEARTBEAT_RESPONSE_DELAY_NS - 1).len() == 0
+    let asks = r.on_timer(3 + blood_rtps.HEARTBEAT_RESPONSE_DELAY_NS)
+    assert asks.len() == 2
+    let (sn, lacks, _) = nackfrag_of(asks[1])
+    assert sn == 2 && is_frags(lacks, [2, 3])
+}
+
+test "a HEARTBEAT_FRAG does not start the delay again while an answer is pending; a stale one arms nothing" {
+    let s = big(1, 20)
+    let r = blood_rtps.ReliableReader.new(fr(2), fw(1))
+    assert r.on_heartbeat(1, 2, 1, false, 3).len() == 0
+    let due = r.reply_due
+    assert due == 3 + blood_rtps.HEARTBEAT_RESPONSE_DELAY_NS
+    assert r.on_heartbeat_frag(1, 1, 5, 9).len() == 0
+    assert r.reply_due == due
+    let fresh = blood_rtps.ReliableReader.new(fr(3), fw(1))
+    assert fresh.on_heartbeat_frag(1, 1, 5, 7).len() == 0
+    let armed = fresh.reply_due
+    assert armed == 7 + blood_rtps.HEARTBEAT_RESPONSE_DELAY_NS
+    assert fresh.on_heartbeat_frag(1, 1, 4, 9).len() == 0
+    assert fresh.reply_due == armed
 }
 
 test "an ACKNACK for a fragmented sample re-sends its fragments within a bound and ends with a HEARTBEAT_FRAG" {
@@ -361,22 +420,27 @@ test "an ACKNACK for a fragmented sample re-sends its fragments within a bound a
     // The reader takes the 64 fragments; the HEARTBEAT_FRAG gets the remaining six asked for.
     let s = big(7, 560)
     let r = blood_rtps.ReliableReader.new(fr(2), fw(1))
+    r.set_response_delay(0)
     let i: u32 = 1
     while i <= 64 {
         r.on_data_frag(1, i, 1, 8, 560, blood_rtps.CHANGE_ALIVE, piece(s, blood_rtps.fragment_offset(i, 8), blood_rtps.fragment_offset(i, 8) + 8), i.to_u64())
         i += 1
     }
     assert r.parts.len() == 1 && r.ready.len() == 0
-    let asks = r.on_heartbeat_frag(1, 70, 1)
-    assert asks.len() == 1
-    let (sn2, lacks, _) = nackfrag_of(asks[0])
+    // The HEARTBEAT_FRAG gets the remaining six asked for; the ACKNACK before it leaves the
+    // half-held sample alone: no bit for it.
+    let asks = r.on_heartbeat_frag(1, 70, 1, 0)
+    assert asks.len() == 2
+    let (base0, asked0, _) = ack_of(asks[0])
+    assert base0 == 1 && asked0.len() == 0
+    let (sn2, lacks, _) = nackfrag_of(asks[1])
     assert sn2 == 1 && is_frags(lacks, [65, 66, 67, 68, 69, 70])
-    // The ACKNACK of a heartbeat leaves the half-held sample alone: no bit for it.
+    // A HEARTBEAT asks the same way.
     let acks = fanswered(mut r, 1, 1, 1)
     assert acks.len() == 2
     let (base, asked, _) = ack_of(acks[0])
     assert base == 1 && asked.len() == 0
-    let rest = w.on_nackfrag(fr(2), 1, asks_set(asks[0]), 2)
+    let rest = w.on_nackfrag(fr(2), 1, asks_set(asks[1]), 2)
     assert rest.len() == 7
     assert frag_is(rest[0], .Some(fr(2)), 1, 65, 1)
     assert frag_is(rest[5], .Some(fr(2)), 1, 70, 1)
@@ -567,7 +631,7 @@ fn freceive(mut r: blood_rtps.ReliableReader, data: [u8], now: u64) -> Vec<blood
         match m.submessages[i] {
             .DataFrag { writer_sn, inline_qos, fragment_starting_num, fragments_in_submessage, fragment_size, sample_size, payload, .. } => out.append_move(move r.on_data_frag(writer_sn.to_u64() ?? 0, fragment_starting_num, fragments_in_submessage, fragment_size, sample_size, fkind(inline_qos), payload.to_vec(), now)),
             .Heartbeat { first_sn, last_sn, count, is_final, .. } => out.append_move(move r.on_heartbeat(first_sn.to_u64() ?? 0, last_sn.to_u64() ?? 0, count, is_final, now)),
-            .HeartbeatFrag { writer_sn, last_fragment_num, count, .. } => out.append_move(move r.on_heartbeat_frag(writer_sn.to_u64() ?? 0, last_fragment_num, count)),
+            .HeartbeatFrag { writer_sn, last_fragment_num, count, .. } => out.append_move(move r.on_heartbeat_frag(writer_sn.to_u64() ?? 0, last_fragment_num, count, now)),
             .Gap { gap_start, gap_list, .. } => out.append_move(move r.on_gap(gap_start.to_u64() ?? 0, gap_list)),
             _ => assert false,
         }
@@ -675,8 +739,11 @@ test "over the wire, the sequence a writer sends for a large sample — DATA_FRA
     assert frag_is(repair[0], .Some(fr(2)), 1, 2, 1)
     let (_, hsn, hlast, _) = hbfrag_of(repair[1])
     assert hsn == 1 && hlast == 3
-    let silent = freceive(mut r, femit(repair, wp, w, .BigEndian)?.view_of(), 3)?
-    assert silent.len() == 0 && r.ready.len() == 1 && same(r.ready[0].payload, s)
+    // The repair completes the sample; the HEARTBEAT_FRAG after it is answered with the confirmation.
+    let answered = freceive(mut r, femit(repair, wp, w, .BigEndian)?.view_of(), 3)?
+    assert answered.len() == 1 && r.ready.len() == 1 && same(r.ready[0].payload, s)
+    let (base0, asked0, _) = ack_of(answered[0])
+    assert base0 == 2 && asked0.len() == 0
     // The confirmation over the wire: base 2, nothing asked.
     let beat2 = w.on_timer()
     let confirm = freceive(mut r, femit(beat2, wp, w, .LittleEndian)?.view_of(), 4)?
