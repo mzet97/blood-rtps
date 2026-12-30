@@ -64,6 +64,12 @@ pub const REASSEMBLY_TIMEOUT_NS: u64 = 30000000000
 /// Incomplete samples asked about by NACK_FRAG on one HEARTBEAT; the rest wait for the next.
 pub const MAX_NACKFRAGS_PER_HEARTBEAT: u64 = 4
 
+/// R::heartbeatResponseDelay (§ 8.4.12.2, Table 8.77 T5): how long a reliable reader waits
+/// before answering a HEARTBEAT, with what is missing at the end of it — so that the last
+/// datagrams of a large sample, which a small HEARTBEAT can overtake, are there before the
+/// reader decides. The norm's default; `ReliableReader.set_response_delay` changes it.
+pub const HEARTBEAT_RESPONSE_DELAY_NS: u64 = 500000000
+
 /// The fragments a sample of `sample_size` octets is cut into (§ 8.3.8.3):
 /// (dataSize / fragmentSize) + ((dataSize % fragmentSize) ? 1 : 0). A fragment size of 0
 /// never fragments: the sample is one piece.
@@ -139,6 +145,9 @@ pub struct ReaderProxy {
     /// The first number this reader is to be sent: a reader that joined after the history
     /// began is not sent what was written before it. 0 for the whole history.
     pub from_sn: u64
+    /// The newest number sent to this reader; 0 before any. A reader that was sent a sample
+    /// is not sent it again because it said it has nothing — only because it asks.
+    pub sent: u64
     /// The last NACK_FRAG accepted: the same count for the same number is a duplicate.
     nackfrag_count: u32
     nackfrag_sn: u64
@@ -230,7 +239,7 @@ fn proxy_index(w: ReliableWriter, reader: Guid) -> Option<u64> {
 pub fn ReliableWriter.add_reader(mut w: ReliableWriter, reader: Guid) {
     match proxy_index(w, reader) {
         .Some(_) => (),
-        .None => w.readers.push(ReaderProxy { reader, missing: set_at(w.last_sn + 1), ack_count: 0, from_sn: 0, nackfrag_count: 0, nackfrag_sn: 0 }),
+        .None => w.readers.push(ReaderProxy { reader, missing: set_at(w.last_sn + 1), ack_count: 0, from_sn: 0, sent: 0, nackfrag_count: 0, nackfrag_sn: 0 }),
     }
 }
 
@@ -317,6 +326,10 @@ pub fn ReliableWriter.write_change(mut w: ReliableWriter, move payload: Vec<u8>,
     while w.history.len() > w.depth {
         w.history.drop_front(1)
     }
+    // The sample goes to every reader: each of them is now owed the number.
+    for p in mut w.readers {
+        p.sent = sn
+    }
     let out: Vec<Action> = Vec.new<Action>()
     if fragmented {
         // A new sample goes whole: flow control is a repair's concern (8.4.14.1).
@@ -367,6 +380,21 @@ fn send_sample(mut w: ReliableWriter, reader: Option<Guid>, sn: u64) -> Vec<Acti
     } else {
         out.push(Action.Data { writer: w.writer, reader, sn, kind: history_kind(w, sn) })
     }
+    if out.len() > 0 {
+        match reader {
+            .Some(r) => {
+                match proxy_index(w, r) {
+                    .Some(i) => {
+                        if sn > w.readers[i].sent {
+                            w.readers[i].sent = sn
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
     out
 }
 
@@ -413,9 +441,10 @@ pub fn ReliableWriter.fragment(w: ReliableWriter, sn: u64, first: u32, n: u16) -
 /// the reader starts at, are declared irrelevant with a GAP — gapStart and the others in one
 /// bitmap. A
 /// HEARTBEAT follows a repair, so the reader learns at once what else exists. A pre-emptive
-/// ACKNACK — the reader has nothing and asks for nothing, the form a reader sends on start-up —
-/// is answered with the first sample it can receive and a HEARTBEAT. A stale count (lower than
-/// the last accepted one) or an unknown reader changes nothing.
+/// ACKNACK — the reader has nothing and asks for nothing, the form a reader sends on start-up
+/// or in answer to a greeting — is answered with a HEARTBEAT, and before it with the first
+/// sample the reader can receive, unless that sample was already sent to it. A stale count
+/// (lower than the last accepted one) or an unknown reader changes nothing.
 pub fn ReliableWriter.on_acknack(mut w: ReliableWriter, reader: Guid, reader_sn_state: SequenceNumberSet, count: u32) -> Vec<Action> {
     let out: Vec<Action> = Vec.new<Action>()
     let i = match proxy_index(w, reader) {
@@ -438,7 +467,11 @@ pub fn ReliableWriter.on_acknack(mut w: ReliableWriter, reader: Guid, reader_sn_
     // nothing goes.
     let from = if first < w.readers[i].from_sn { w.readers[i].from_sn } else { first }
     if base <= 1 && bits == 0 {
-        if from <= last {
+        // The first sample goes only to a reader that was sent none of it: one that matched
+        // before a write was sent that write with the others — its greeting's answer arrives
+        // after it — and repeats nothing for a reader that was repaired already. What exists
+        // is told either way, and what did not arrive is asked for from there.
+        if from <= last && from > w.readers[i].sent {
             out.append_move(send_sample(mut w, .Some(reader), from))
         }
         out.push(w.heartbeat(.Some(reader)))
@@ -602,6 +635,13 @@ pub struct ReliableReader {
     pub ready: Vec<Sample>
     /// Samples whose fragments are only partly held.
     pub parts: Vec<Part>
+    /// When the answer a HEARTBEAT calls for is due, in the adapter's nanoseconds; 0 when
+    /// none is pending. The adapter waits no longer than this and calls `on_timer` there.
+    pub reply_due: u64
+    /// The newest number a HEARTBEAT told of: the answer covers everything up to it.
+    announced: u64
+    /// R::heartbeatResponseDelay; 0 answers a HEARTBEAT at once.
+    response_delay: u64
     /// The limits of re-assembly: samples at once, largest sample, time to wait.
     reassembly_limit: u64
     sample_limit: u32
@@ -622,6 +662,9 @@ pub fn ReliableReader.new(reader: Guid, writer: Guid) -> ReliableReader {
         ack_count: 0,
         ready: Vec.new<Sample>(),
         parts: Vec.new<Part>(),
+        reply_due: 0,
+        announced: 0,
+        response_delay: HEARTBEAT_RESPONSE_DELAY_NS,
         reassembly_limit: MAX_REASSEMBLY,
         sample_limit: MAX_SAMPLE_SIZE,
         reassembly_timeout: REASSEMBLY_TIMEOUT_NS,
@@ -635,6 +678,12 @@ pub fn ReliableReader.set_reassembly_limits(mut r: ReliableReader, max_samples: 
     r.reassembly_limit = max_samples
     r.sample_limit = max_sample_size
     r.reassembly_timeout = timeout_ns
+}
+
+/// Sets R::heartbeatResponseDelay, in nanoseconds: how long the reader waits before answering
+/// a HEARTBEAT; 0 answers at once. An answer already pending keeps its deadline.
+pub fn ReliableReader.set_response_delay(mut r: ReliableReader, delay_ns: u64) {
+    r.response_delay = delay_ns
 }
 
 /// True when fragment `f` of the part is held.
@@ -855,11 +904,26 @@ fn ReliableReader.skip(mut r: ReliableReader, sn: u64) {
     ()
 }
 
-/// Applies a HEARTBEAT. A count lower than the last accepted one is stale and ignored. A
-/// firstSN beyond the next expected number makes everything before it irrelevant: the writer
-/// no longer has it. The reader answers with an ACKNACK for what it lacks, or with the
-/// confirmation that it has everything up to lastSN.
-pub fn ReliableReader.on_heartbeat(mut r: ReliableReader, first_sn: u64, last_sn: u64, count: u32) -> Vec<Action> {
+/// The answer a HEARTBEAT calls for, with what is missing now: the ACKNACK up to the newest
+/// number a HEARTBEAT told of, and — 8.4.14.1: a HEARTBEAT may trigger both — a NACK_FRAG for
+/// the fragments still lacking of each sample partly held.
+fn reply(mut r: ReliableReader) -> Vec<Action> {
+    let out: Vec<Action> = Vec.new<Action>()
+    out.push(ask(mut r, r.announced))
+    out.append_move(nackfrags(mut r, r.announced))
+    out
+}
+
+/// Applies a HEARTBEAT (§ 8.3.8.6, Table 8.44). A count lower than the last accepted one is
+/// stale and ignored. A firstSN beyond the next expected number makes everything before it
+/// irrelevant: the writer no longer has it (§ 8.4.12.2, T7). A HEARTBEAT without the Final
+/// flag asks for an answer (T2): an ACKNACK for what it lacks, or the confirmation that it has
+/// everything up to lastSN, and the NACK_FRAGs for the fragments still lacking. The answer
+/// goes after R::heartbeatResponseDelay (T5) — by `on_timer`, with what is missing then: a
+/// HEARTBEAT can overtake the last datagrams of what it tells of. `now` is the adapter's
+/// monotonic nanoseconds. A HEARTBEAT with the Final flag set is advisory: it tells, and asks
+/// for nothing.
+pub fn ReliableReader.on_heartbeat(mut r: ReliableReader, first_sn: u64, last_sn: u64, count: u32, final: bool, now: u64) -> Vec<Action> {
     let out: Vec<Action> = Vec.new<Action>()
     if count < r.heartbeat_count {
         return out
@@ -869,11 +933,29 @@ pub fn ReliableReader.on_heartbeat(mut r: ReliableReader, first_sn: u64, last_sn
         r.last_sn = first_sn - 1
         deliver_waiting(mut r)
     }
-    out.push(ask(mut r, last_sn))
-    // A heartbeat may trigger both an ACKNACK and NACK_FRAGs (8.4.14.1): the fragments still
-    // lacking of the samples partly held.
-    out.append_move(nackfrags(mut r, last_sn))
+    if last_sn > r.announced {
+        r.announced = last_sn
+    }
+    if !final {
+        if r.response_delay == 0 {
+            out.append_move(reply(mut r))
+        } else if r.reply_due == 0 {
+            // Entered must_send_ack: the delay counts from here, and a HEARTBEAT that comes
+            // meanwhile does not start it again (T5).
+            r.reply_due = now + r.response_delay
+        }
+    }
     out
+}
+
+/// The reader's timer (Table 8.77 T5): the answer a HEARTBEAT called for, once its delay has
+/// elapsed at `now`; nothing before, and nothing when none is pending.
+pub fn ReliableReader.on_timer(mut r: ReliableReader, now: u64) -> Vec<Action> {
+    if r.reply_due != 0 && now >= r.reply_due {
+        r.reply_due = 0
+        return reply(mut r)
+    }
+    Vec.new<Action>()
 }
 
 /// Offers fragments of a sample (§ 8.3.8.3): `n` consecutive ones from `first`, a byte range
@@ -1019,6 +1101,9 @@ pub fn ReliableReader.take(move r: ReliableReader) -> (Vec<Sample>, ReliableRead
             ack_count: r.ack_count,
             ready: Vec.new<Sample>(),
             parts: r.parts,
+            reply_due: r.reply_due,
+            announced: r.announced,
+            response_delay: r.response_delay,
             reassembly_limit: r.reassembly_limit,
             sample_limit: r.sample_limit,
             reassembly_timeout: r.reassembly_timeout,

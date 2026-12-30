@@ -214,7 +214,7 @@ test "a reader that loses the first sample gets the repair after ACKNACK and HEA
     assert beat.len() == 1
     let (first2, last2, beat_count) = heartbeat_state(beat[0])
     assert first2 == 1 && last2 == 3 && beat_count == 5
-    let again = r.on_heartbeat(first2, last2, beat_count)
+    let again = answered(mut r, first2, last2, beat_count)
     let (base2, lacks2, count2) = ack_state(again[0])
     assert base2 == 1 && is_sns(lacks2, [1]) && count2 == 2
     assert ack_width(again[0]) == 3
@@ -232,7 +232,7 @@ test "a reader that loses the first sample gets the repair after ACKNACK and HEA
     assert r_after.ready.len() == 0 && r_after.pending.len() == 0 && r_after.last_sn == 3
 
     // A heartbeat now only gets the confirmation: base 4, an empty bitmap.
-    let done = r_after.on_heartbeat(1, 3, 5)
+    let done = answered(mut r_after, 1, 3, 5)
     let (base3, lacks3, _) = ack_state(done[0])
     assert base3 == 4 && lacks3.len() == 0 && ack_width(done[0]) == 0
 }
@@ -328,30 +328,48 @@ test "a stale ACKNACK and an ACKNACK from an unknown reader change nothing" {
     assert gone.len() == 0
 }
 
-test "a pre-emptive ACKNACK — nothing received, nothing asked for — is answered with the first sample and a HEARTBEAT" {
+test "a pre-emptive ACKNACK — nothing received, nothing asked for — is answered with the first sample only for a reader that was sent nothing, and always with a HEARTBEAT" {
     // On a reader's start-up CycloneDDS writes (base 1, numBits 1, bit 0), or like RTI an
     // empty set with count 0: both say "I have nothing; tell me what exists".
     let w = blood_rtps.ReliableWriter.new(writer_guid(1), 16)
-    w.add_reader(reader_guid(2))
     for i in 1..4 {
         let (_, _) = w.write(payload(i.to_u8()))
     }
-    let empty = w.on_acknack(reader_guid(2), set_from(1), 0)
+    // A reader that matched after the writes was sent nothing: it gets the first sample.
+    let late = reader_guid(2)
+    w.add_reader(late)
+    let empty = w.on_acknack(late, set_from(1), 0)
     assert empty.len() == 2
-    assert_is_data(empty[0], .Some(reader_guid(2)), 1)
+    assert_is_data(empty[0], .Some(late), 1)
     let (first, last, _) = heartbeat_state(empty[1])
     assert first == 1 && last == 3
-    let bit = w.on_acknack(reader_guid(2), asks_for(1, [1]), 1)
+    // The same answer again would repeat the sample it was just sent: only what exists goes.
+    let again = w.on_acknack(late, set_from(1), 1)
+    assert again.len() == 1
+    let (af, al, _) = heartbeat_state(again[0])
+    assert af == 1 && al == 3
+    // A reader that matched before a write is sent that write with the others: its answer to
+    // the greeting — nothing received, nothing asked for, which arrives after the write — is
+    // not a reason to send the first sample again. It is told what exists; it asks for what
+    // did not arrive.
+    let early = reader_guid(3)
+    w.add_reader(early)
+    w.write(payload(9))
+    let greeted = w.on_acknack(early, set_from(1), 0)
+    assert greeted.len() == 1
+    let (gf, gl, _) = heartbeat_state(greeted[0])
+    assert gf == 1 && gl == 4
+    let bit = w.on_acknack(early, asks_for(1, [1]), 1)
     assert bit.len() == 2
-    assert_is_data(bit[0], .Some(reader_guid(2)), 1)
+    assert_is_data(bit[0], .Some(early), 1)
     // A reader that starts after the history began is told what exists, and nothing older.
-    let late = reader_guid(3)
-    w.add_reader(late)
-    w.reader_starts_from(late, 4)
-    let next = w.on_acknack(late, set_from(1), 0)
+    let skip = reader_guid(4)
+    w.add_reader(skip)
+    w.reader_starts_from(skip, 5)
+    let next = w.on_acknack(skip, set_from(1), 0)
     assert next.len() == 1
     let (lf, ll, _) = heartbeat_state(next[0])
-    assert lf == 1 && ll == 3
+    assert lf == 1 && ll == 4
     // Before the first sample there is nothing to tell.
     let fresh = blood_rtps.ReliableWriter.new(writer_guid(1), 4)
     fresh.add_reader(reader_guid(2))
@@ -446,7 +464,7 @@ test "a late reader is sent the whole history after it answers the first heartbe
     let (first, last, count) = heartbeat_state(w.on_timer()[0])
     assert first == 1 && last == 3 && count == 4
     let r = blood_rtps.ReliableReader.new(late, writer_guid(1))
-    let ask = r.on_heartbeat(first, last, count)
+    let ask = answered(mut r, first, last, count)
     let (base, lacks, ask_count) = ack_state(ask[0])
     assert base == 1 && is_sns(lacks, [1, 2, 3]) && ack_width(ask[0]) == 3 && ask_count == 1
     let all = accept(mut w, ask[0])
@@ -471,7 +489,7 @@ test "a reader that joins after the history began gets nothing from before the n
     // The HEARTBEAT is the same for everyone: the history is what it is.
     assert first == 1 && last == 3 && count == 4
     let r = blood_rtps.ReliableReader.new(late, writer_guid(1))
-    let ask = r.on_heartbeat(first, last, count)
+    let ask = answered(mut r, first, last, count)
     let (base, lacks, _) = ack_state(ask[0])
     assert base == 1 && is_sns(lacks, [1, 2, 3])
     let all = accept(mut w, ask[0])
@@ -486,7 +504,7 @@ test "a reader that joins after the history began gets nothing from before the n
     // A number from the start on is answered as for any reader.
     let (sn, _) = w.write(payload(9))
     assert sn == 4
-    let again = r.on_heartbeat(1, 4, 5)
+    let again = answered(mut r, 1, 4, 5)
     let (base2, lacks2, _) = ack_state(again[0])
     assert base2 == 4 && is_sns(lacks2, [4])
     let one = accept(mut w, again[0])
@@ -523,7 +541,7 @@ test "beyond 256 numbers above a gap nothing is kept and the gap is asked for" {
     assert full.len() == 0 && r.pending.len() == 255
     // A heartbeat is answered with a bitmap as wide as the heartbeat's range (capped at 256):
     // only 1 is asked for, and the 2..256 it holds are clear.
-    let beat = r.on_heartbeat(1, 257, 1)
+    let beat = answered(mut r, 1, 257, 1)
     let (base2, lacks2, _) = ack_state(beat[0])
     assert base2 == 1 && is_sns(lacks2, [1]) && ack_width(beat[0]) == 256
     r.on_data(1, payload(1))
@@ -536,19 +554,62 @@ test "a heartbeat whose firstSN is beyond the next expected makes everything bef
     let r = blood_rtps.ReliableReader.new(reader_guid(2), writer_guid(1))
     r.on_data(6, payload(6))
     assert r.pending.len() == 1
-    let ask = r.on_heartbeat(5, 7, 1)
+    let ask = answered(mut r, 5, 7, 1)
     let (base, lacks, count) = ack_state(ask[0])
     assert base == 5 && is_sns(lacks, [5, 7]) && ack_width(ask[0]) == 3 && count == 2
     assert r.last_sn == 4
     // A count lower than the last accepted is stale; the same count is answered again.
-    let stale = r.on_heartbeat(5, 7, 0)
+    let stale = answered(mut r, 5, 7, 0)
     assert stale.len() == 0
-    let again = r.on_heartbeat(5, 7, 1)
+    let again = answered(mut r, 5, 7, 1)
     assert again.len() == 1
     // Once 5 arrives, the held 6 follows it.
     r.on_data(5, payload(5))
     let (got, r) = r.take()
     assert is_sns(sns_of(got), [5, 6])
+}
+
+/// The reader's answer to a HEARTBEAT that asks for one, as it goes out once
+/// R::heartbeatResponseDelay has passed (§ 8.4.12.2, Table 8.77 T5).
+fn answered(mut r: blood_rtps.ReliableReader, first: u64, last: u64, count: u32) -> Vec<blood_rtps.Action> {
+    let out = r.on_heartbeat(first, last, count, false, 0)
+    out.append_move(r.on_timer(blood_rtps.HEARTBEAT_RESPONSE_DELAY_NS))
+    out
+}
+
+test "a HEARTBEAT is answered after the response delay — with what is still missing then, not what the HEARTBEAT overtook" {
+    let r = blood_rtps.ReliableReader.new(reader_guid(2), writer_guid(1))
+    assert r.reply_due == 0
+    // T2: a HEARTBEAT without the Final flag asks for an answer; T5: it goes after the delay.
+    let now: u64 = 7000000000
+    let none = r.on_heartbeat(1, 2, 1, false, now)
+    assert none.len() == 0 && r.reply_due == now + blood_rtps.HEARTBEAT_RESPONSE_DELAY_NS
+    // Before the delay nothing goes, and the deadline stays.
+    assert r.on_timer(now + 1).len() == 0 && r.reply_due == now + blood_rtps.HEARTBEAT_RESPONSE_DELAY_NS
+    // What the HEARTBEAT told of arrives meanwhile — it overtook nothing, only the datagrams
+    // were slow: the answer is just the confirmation.
+    r.on_data(1, payload(1))
+    r.on_data(2, payload(2))
+    let late = r.on_timer(now + blood_rtps.HEARTBEAT_RESPONSE_DELAY_NS)
+    assert late.len() == 1 && r.reply_due == 0
+    let (base, lacks, _) = ack_state(late[0])
+    assert base == 3 && lacks.len() == 0
+    // A second HEARTBEAT before the delay does not postpone the answer, and the answer covers
+    // everything the newest one told of.
+    r.on_heartbeat(1, 3, 2, false, now + 1000000000)
+    r.on_heartbeat(1, 4, 3, false, now + 2000000000)
+    assert r.reply_due == now + 1000000000 + blood_rtps.HEARTBEAT_RESPONSE_DELAY_NS
+    let ask = r.on_timer(now + 2000000000 + blood_rtps.HEARTBEAT_RESPONSE_DELAY_NS)
+    assert ask.len() == 1
+    let (base2, lacks2, _) = ack_state(ask[0])
+    assert base2 == 3 && is_sns(lacks2, [3, 4])
+    // A HEARTBEAT with the Final flag set is advisory (T2): it asks for nothing.
+    let advisory = r.on_heartbeat(1, 4, 4, true, now + 3000000000)
+    assert advisory.len() == 0 && r.reply_due == 0
+    // With no delay the answer goes at once.
+    r.set_response_delay(0)
+    let at_once = r.on_heartbeat(1, 4, 5, false, now + 4000000000)
+    assert at_once.len() == 1 && r.reply_due == 0
 }
 
 test "nothing is sent before the first sample" {
@@ -575,7 +636,7 @@ test "a reader that joins is greeted with a HEARTBEAT of what the writer holds �
     assert heartbeat_targets(greet) == (writer_guid(1), Option<blood_rtps.Guid>.Some(reader_guid(2)))
     // The reader answers it as it answers any HEARTBEAT — an ACKNACK asking for nothing.
     let r = blood_rtps.ReliableReader.new(reader_guid(2), writer_guid(1))
-    let answer = r.on_heartbeat(first, last, count)
+    let answer = answered(mut r, first, last, count)
     let (base, missing, _) = ack_state(answer[0])
     assert answer.len() == 1 && base == 1 && missing.len() == 0
     // After two samples the greeting tells the next reader both are there; the counts go on
@@ -662,18 +723,20 @@ fn inline_kind(inline_qos: Vec<blood_rtps.Parameter>) -> u8 {
     blood_rtps.CHANGE_ALIVE
 }
 
-/// The reader's side of the wire: applies every submessage of a datagram.
+/// The reader's side of the wire: applies every submessage of a datagram. The answer a
+/// HEARTBEAT called for goes after R::heartbeatResponseDelay: time passes before it.
 fn receive(mut r: blood_rtps.ReliableReader, data: [u8]) -> Vec<blood_rtps.Action> fails { blood_rtps.Error } {
     let m = decoded(data)?
     let out: Vec<blood_rtps.Action> = Vec.new<blood_rtps.Action>()
     for i in 0..m.submessages.len() {
         match m.submessages[i] {
             .Data { writer_sn, inline_qos, payload: .Some(pl), .. } => out.append_move(move r.on_change(writer_sn.to_u64() ?? 0, pl.bytes.to_vec(), inline_kind(inline_qos))),
-            .Heartbeat { first_sn, last_sn, count, .. } => out.append_move(move r.on_heartbeat(first_sn.to_u64() ?? 0, last_sn.to_u64() ?? 0, count)),
+            .Heartbeat { first_sn, last_sn, count, is_final, .. } => out.append_move(move r.on_heartbeat(first_sn.to_u64() ?? 0, last_sn.to_u64() ?? 0, count, is_final, 0)),
             .Gap { gap_start, gap_list, .. } => out.append_move(move r.on_gap(gap_start.to_u64() ?? 0, gap_list)),
             _ => assert false,
         }
     }
+    out.append_move(r.on_timer(blood_rtps.HEARTBEAT_RESPONSE_DELAY_NS))
     out
 }
 

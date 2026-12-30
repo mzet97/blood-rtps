@@ -228,7 +228,7 @@ test "a lost fragment is asked for by NACK_FRAG on the HEARTBEAT; the ACKNACK ne
     let r = blood_rtps.ReliableReader.new(fr(2), fw(1))
     r.on_data_frag(1, 1, 1, 8, 20, blood_rtps.CHANGE_ALIVE, piece(s, 0, 8), 0)
     r.on_data_frag(1, 3, 1, 8, 20, blood_rtps.CHANGE_ALIVE, piece(s, 16, 20), 1)
-    let acts = r.on_heartbeat(1, 1, 1)
+    let acts = fanswered(mut r, 1, 1, 1)
     // 8.4.14.1: a sample is negatively acknowledged only when every fragment is missing. The
     // bitmap covers it with a clear bit; the fragment is asked for by the NACK_FRAG.
     assert acts.len() == 2
@@ -244,10 +244,41 @@ test "a lost fragment is asked for by NACK_FRAG on the HEARTBEAT; the ACKNACK ne
     // The repair completes the sample; the next heartbeat confirms everything.
     r.on_data_frag(1, 2, 1, 8, 20, blood_rtps.CHANGE_ALIVE, piece(s, 8, 16), 2)
     assert r.ready.len() == 1
-    let after = r.on_heartbeat(1, 1, 2)
+    let after = fanswered(mut r, 1, 1, 2)
     assert after.len() == 1
     let (base2, asked2, _) = ack_of(after[0])
     assert base2 == 2 && asked2.len() == 0
+}
+
+test "a HEARTBEAT that overtakes the last datagrams of a large sample is not answered with a NACK_FRAG for what is still on the way" {
+    let s = big(1, 20)
+    let r = blood_rtps.ReliableReader.new(fr(2), fw(1))
+    // The first fragments are in; the HEARTBEAT tells of sample 1 before the rest arrives.
+    r.on_data_frag(1, 1, 1, 8, 20, blood_rtps.CHANGE_ALIVE, piece(s, 0, 8), 0)
+    assert r.on_heartbeat(1, 1, 1, false, 5).len() == 0
+    // The rest arrives within the response delay: the answer is the confirmation alone.
+    r.on_data_frag(1, 2, 2, 8, 20, blood_rtps.CHANGE_ALIVE, piece(s, 8, 20), 6)
+    let late = r.on_timer(5 + blood_rtps.HEARTBEAT_RESPONSE_DELAY_NS)
+    assert late.len() == 1 && r.ready.len() == 1
+    let (base, asked, _) = ack_of(late[0])
+    assert base == 2 && asked.len() == 0
+    // A fragment really lost is asked for — by the NACK_FRAG of the answer, not before the delay.
+    let t = big(2, 20)
+    r.on_data_frag(2, 1, 1, 8, 20, blood_rtps.CHANGE_ALIVE, piece(t, 0, 8), 10)
+    assert r.on_heartbeat(1, 2, 2, false, 11).len() == 0
+    assert r.on_timer(11 + blood_rtps.HEARTBEAT_RESPONSE_DELAY_NS - 1).len() == 0
+    let asks = r.on_timer(11 + blood_rtps.HEARTBEAT_RESPONSE_DELAY_NS)
+    assert asks.len() == 2
+    let (sn, lacks, _) = nackfrag_of(asks[1])
+    assert sn == 2 && is_frags(lacks, [2, 3])
+}
+
+/// The reader's answer to a HEARTBEAT that asks for one, as it goes out once
+/// R::heartbeatResponseDelay has passed (§ 8.4.12.2, Table 8.77 T5).
+fn fanswered(mut r: blood_rtps.ReliableReader, first: u64, last: u64, count: u32) -> Vec<blood_rtps.Action> {
+    let out = r.on_heartbeat(first, last, count, false, 0)
+    out.append_move(r.on_timer(blood_rtps.HEARTBEAT_RESPONSE_DELAY_NS))
+    out
 }
 
 test "the writer answers a NACK_FRAG with the missing fragments and a HEARTBEAT_FRAG; the same NACK_FRAG again changes nothing" {
@@ -341,7 +372,7 @@ test "an ACKNACK for a fragmented sample re-sends its fragments within a bound a
     let (sn2, lacks, _) = nackfrag_of(asks[0])
     assert sn2 == 1 && is_frags(lacks, [65, 66, 67, 68, 69, 70])
     // The ACKNACK of a heartbeat leaves the half-held sample alone: no bit for it.
-    let acks = r.on_heartbeat(1, 1, 1)
+    let acks = fanswered(mut r, 1, 1, 1)
     assert acks.len() == 2
     let (base, asked, _) = ack_of(acks[0])
     assert base == 1 && asked.len() == 0
@@ -374,7 +405,7 @@ test "an incomplete sample expires after the re-assembly time: its fragments are
     assert r.parts.len() == 1
     assert r.expire(30000000005) == 1
     assert r.parts.len() == 0 && r.frag_stats.expired == 1
-    let acts = r.on_heartbeat(1, 1, 1)
+    let acts = fanswered(mut r, 1, 1, 1)
     assert acts.len() == 1
     let (base, asked, _) = ack_of(acts[0])
     assert base == 1 && asked.len() == 1 && asked[0] == 1
@@ -395,7 +426,7 @@ test "re-assembly is bounded: a sample above the size limit, one arriving with t
     assert r.parts.len() == 1
     let b = r.on_data_frag(2, 1, 1, 8, 20, blood_rtps.CHANGE_ALIVE, piece(big(3, 20), 0, 8), 0)
     assert b.len() == 0 && r.parts.len() == 1 && r.frag_stats.refused_full == 1
-    let acts = r.on_heartbeat(1, 2, 1)
+    let acts = fanswered(mut r, 1, 2, 1)
     assert acts.len() == 2
     let (base, asked, _) = ack_of(acts[0])
     assert base == 1 && asked.len() == 1 && asked[0] == 2
@@ -527,19 +558,21 @@ fn fdecoded(data: [u8]) -> blood_rtps.Message fails { blood_rtps.Error } {
     m
 }
 
-/// The reader's side of the wire: applies every submessage of a datagram.
+/// The reader's side of the wire: applies every submessage of a datagram. The answer a
+/// HEARTBEAT called for goes after R::heartbeatResponseDelay: time passes before it.
 fn freceive(mut r: blood_rtps.ReliableReader, data: [u8], now: u64) -> Vec<blood_rtps.Action> fails { blood_rtps.Error } {
     let m = fdecoded(data)?
     let out: Vec<blood_rtps.Action> = Vec.new<blood_rtps.Action>()
     for i in 0..m.submessages.len() {
         match m.submessages[i] {
             .DataFrag { writer_sn, inline_qos, fragment_starting_num, fragments_in_submessage, fragment_size, sample_size, payload, .. } => out.append_move(move r.on_data_frag(writer_sn.to_u64() ?? 0, fragment_starting_num, fragments_in_submessage, fragment_size, sample_size, fkind(inline_qos), payload.to_vec(), now)),
-            .Heartbeat { first_sn, last_sn, count, .. } => out.append_move(move r.on_heartbeat(first_sn.to_u64() ?? 0, last_sn.to_u64() ?? 0, count)),
+            .Heartbeat { first_sn, last_sn, count, is_final, .. } => out.append_move(move r.on_heartbeat(first_sn.to_u64() ?? 0, last_sn.to_u64() ?? 0, count, is_final, now)),
             .HeartbeatFrag { writer_sn, last_fragment_num, count, .. } => out.append_move(move r.on_heartbeat_frag(writer_sn.to_u64() ?? 0, last_fragment_num, count)),
             .Gap { gap_start, gap_list, .. } => out.append_move(move r.on_gap(gap_start.to_u64() ?? 0, gap_list)),
             _ => assert false,
         }
     }
+    out.append_move(r.on_timer(now + blood_rtps.HEARTBEAT_RESPONSE_DELAY_NS))
     out
 }
 
