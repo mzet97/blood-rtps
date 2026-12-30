@@ -219,6 +219,8 @@ test "the reader re-assembles fragments whatever their order and delivers the sa
     r.on_data_frag(3, 1, 1, 8, 20, blood_rtps.CHANGE_DISPOSE, piece(s3, 0, 8), 6)
     r.on_data_frag(3, 2, 2, 8, 20, blood_rtps.CHANGE_DISPOSE, piece(s3, 8, 20), 7)
     assert r.ready.len() == 3 && r.ready[2].kind == blood_rtps.CHANGE_DISPOSE
+    // Eight fragments offered, one of them twice; three samples completed.
+    assert r.frag_stats.received == 8 && r.frag_stats.completed == 3
 }
 
 test "a lost fragment is asked for by NACK_FRAG on the HEARTBEAT; the ACKNACK neither asks for the sample nor confirms it" {

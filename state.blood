@@ -561,6 +561,8 @@ pub struct Part {
 /// What the re-assembly did, for logs and tests.
 @derive(Copy)
 pub struct FragStats {
+    /// Fragments offered, whatever came of them.
+    pub received: u64
     /// Samples completed from fragments.
     pub completed: u64
     /// Fragments of samples already delivered or held, or already held in a part.
@@ -623,7 +625,7 @@ pub fn ReliableReader.new(reader: Guid, writer: Guid) -> ReliableReader {
         reassembly_limit: MAX_REASSEMBLY,
         sample_limit: MAX_SAMPLE_SIZE,
         reassembly_timeout: REASSEMBLY_TIMEOUT_NS,
-        frag_stats: FragStats { completed: 0, duplicates: 0, refused_size: 0, refused_full: 0, inconsistent: 0, expired: 0 },
+        frag_stats: FragStats { received: 0, completed: 0, duplicates: 0, refused_size: 0, refused_full: 0, inconsistent: 0, expired: 0 },
     }
 }
 
@@ -882,6 +884,7 @@ pub fn ReliableReader.on_heartbeat(mut r: ReliableReader, first_sn: u64, last_sn
 /// same number are refused too. `now` is the adapter's monotonic nanoseconds.
 pub fn ReliableReader.on_data_frag(mut r: ReliableReader, sn: u64, first: u32, n: u16, fragment_size: u16, sample_size: u32, kind: u8, bytes: [u8], now: u64) -> Vec<Action> {
     let out: Vec<Action> = Vec.new<Action>()
+    r.frag_stats.received += 1
     if sn == 0 || sn <= r.last_sn || r.ahead.contains(SequenceNumber.from_u64(sn)) {
         r.frag_stats.duplicates += 1
         return out
