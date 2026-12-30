@@ -194,9 +194,10 @@ pub fn ReliableWriter.entry(w: ReliableWriter, sn: u64) -> Option<Vec<u8>> {
     .None
 }
 
-/// Applies a reader's ACKNACK (§ 8.3.8.4): every number its bitmap asks for is sent again while
-/// the history holds it; the ones it no longer holds, or that lie before the number the reader
-/// starts at, are declared irrelevant with a GAP — gapStart and the others in one bitmap. A
+/// Applies a reader's ACKNACK (§ 8.3.8.1, Table 8.40): every number its bitmap asks for is sent
+/// again while the history holds it; the ones it no longer holds, or that lie before the number
+/// the reader starts at, are declared irrelevant with a GAP — gapStart and the others in one
+/// bitmap. A
 /// HEARTBEAT follows a repair, so the reader learns at once what else exists. A pre-emptive
 /// ACKNACK — the reader has nothing and asks for nothing, the form a reader sends on start-up —
 /// is answered with the first sample it can receive and a HEARTBEAT. A stale count (lower than
@@ -317,9 +318,10 @@ pub fn ReliableReader.new(reader: Guid, writer: Guid) -> ReliableReader {
     }
 }
 
-/// The readerSNState of an ACKNACK (§ 8.3.8.4, § 9.4.2.6): the base is the next number expected,
-/// the bitmap spans the numbers up to `up_to` — at most the 256 a set holds — and a set bit asks
-/// for a number the reader lacks; a clear bit says it is held or was ruled out by a GAP. Empty
+/// The readerSNState of an ACKNACK (§ 8.3.8.1, Table 8.40; § 9.4.2.6, Table 9.5): the base is the
+/// next number expected, the bitmap spans the numbers up to `up_to` — at most the 256 a set
+/// holds — and a set bit asks for a number the reader lacks; a clear bit says it is held or was
+/// ruled out by a GAP. Empty
 /// when everything the writer told of is in order: the confirmation. (The inverse — bits on the
 /// held numbers — is what this implementation wrote first; CycloneDDS reads it as an ACK that
 /// asks for nothing and repairs nothing.)

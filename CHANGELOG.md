@@ -42,24 +42,29 @@ All notable changes to this project are documented here. The format follows
   so it learns at once what else exists instead of waiting for the periodic one. A `GAP` now
   covers exactly the numbers asked for that will not be sent — `gapStart` plus the rest in one
   bitmap — where it used to cover every number below the history in messages of 257.
+- The user ports are those of Tables 9.15 and 9.16 of RTPS 2.5 — user unicast
+  `PB + DG × domain + d3 + PG × participant`, user multicast `PB + DG × domain + d2` — the
+  mapping of 0.1.0. A commit made during the interoperability work (`6c067d2`) exchanged d2
+  and d3 on a misdiagnosis, citing a "Table 9.8" that the specification does not have: the
+  failures seen against CycloneDDS came from the `ACKNACK` bitmap and, on the DDS layer, from
+  the encapsulation of the discovery data, a missing `INFO_DST` and the encoding of the
+  reliability kind. The exchange was undone before any tag; the interop matrix of BloodDDS
+  (Blood↔Blood, CycloneDDS→Blood ×3, Blood→CycloneDDS ×3, a restarted peer) passes with the
+  clauses' mapping, which is also CycloneDDS's (`ddsi_portmapping.c` of the pinned source:
+  `d3 + pg × index` for unicast data, `d2` for multicast data). The test of the default ports
+  asserts the numbers of both tables for domain 0 and for the laboratory domain.
 
 ### Fixed
-- The user ports follow Table 9.8 as written (§ 9.6.2.3): the user unicast port is
-  `PB + DG × domain + d2 + PG × participant` and the user multicast port
-  `PB + DG × domain + d3`; they had d2 and d3 exchanged, so a participant's user port was
-  nine above where the clause puts it (domain 37, index 7: 16675 instead of 16665). The
-  metatraffic unicast port — `spdp_unicast_port`, where SPDP and SEDP listen — was and is
-  `d1`. Found against CycloneDDS, whose metatraffic port of domain 37, index 0 is 16660; the
-  test of the well-known ports now asserts the clause's numbers (7400, 7410, 7401, 7411).
-- The bitmap of an `ACKNACK` asks for the numbers the reader lacks (§ 8.3.8.4, § 9.4.2.6): the
-  base is the next number expected, the bitmap is as wide as the range reported (at most 256
-  numbers) and a set bit is a number to send again. The reader set the bits of the numbers it
-  held and sized the bitmap to the highest of them, and the writer sent everything the set did
-  not contain — consistent with each other, so Blood↔Blood worked, but inverted on the wire:
-  CycloneDDS reads a set bit as a request (`ddsi_reorder_nackmap`, `acknack_is_nack`) and an
-  empty bitmap as a confirmation, so it never resent the first `SEDP` announcement to a Blood
-  reader that had lost it. The writer now sends exactly the numbers asked for, and answers the
-  pre-emptive `ACKNACK` CycloneDDS and RTI write on start-up.
+- The bitmap of an `ACKNACK` asks for the numbers the reader lacks (§ 8.3.8.1, Table 8.40;
+  § 9.4.2.6): the base is the next number expected, the bitmap is as wide as the range
+  reported (at most 256 numbers) and a set bit is a number to send again. The reader set the
+  bits of the numbers it held and sized the bitmap to the highest of them, and the writer sent
+  everything the set did not contain — consistent with each other, so Blood↔Blood worked, but
+  inverted on the wire: CycloneDDS reads a set bit as a request (`ddsi_reorder_nackmap`,
+  `acknack_is_nack`) and an empty bitmap as a confirmation, so it never resent the first `SEDP`
+  announcement to a Blood reader that had lost it. The writer now sends exactly the numbers
+  asked for, and answers the pre-emptive `ACKNACK` CycloneDDS and RTI write on start-up
+  (§ 8.4.2.3 leaves the answer to the writer; a `HEARTBEAT` and the first sample are sent).
 
 [0.2.0]: https://github.com/mzet97/blood-rtps/releases/tag/v0.2.0
 [0.1.0]: https://github.com/mzet97/blood-rtps/releases/tag/v0.1.0
