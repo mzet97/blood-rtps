@@ -6,7 +6,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-29
+## [0.2.0] - 2026-12-30
 
 ### Added
 - Reliability as pure transitions (RTPS 2.5 §§ 8.3.8.2–8.3.8.6, 9.4.5.3–9.4.5.7):

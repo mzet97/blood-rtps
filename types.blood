@@ -124,7 +124,7 @@ fn push_hex_digit(mut out: str, n: u8) {
     }
 }
 
-/// GuidPrefix_t: the 12 octets that, with an EntityId, form a GUID (§ 9.3.1.6).
+/// GuidPrefix_t: the 12 octets that, with an EntityId, form a GUID (§ 9.3.1.1).
 @derive(Copy, Eq)
 pub struct GuidPrefix {
     pub bytes: [u8; 12]
