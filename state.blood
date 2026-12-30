@@ -34,6 +34,39 @@ pub enum Action {
 /// Samples a reader holds at most above a gap: the 256 numbers of one bitmap (§ 9.4.2.5).
 pub const MAX_PENDING: u64 = 256
 
+/// The fragments a sample of `sample_size` octets is cut into (§ 8.3.8.3):
+/// (dataSize / fragmentSize) + ((dataSize % fragmentSize) ? 1 : 0). A fragment size of 0
+/// never fragments: the sample is one piece.
+pub fn fragment_count(sample_size: u64, fragment_size: u16) -> u32 {
+    if fragment_size == 0 || sample_size == 0 {
+        return 1
+    }
+    let fs = fragment_size.to_u64()
+    let n = sample_size / fs + (if sample_size % fs != 0 { 1 } else { 0 })
+    if n > 4294967295 {
+        4294967295
+    } else {
+        n.to_u32()
+    }
+}
+
+/// Where fragment `first` starts inside the sample: (fragmentStartingNum - 1) * fragmentSize
+/// (§ 8.3.8.3). Fragment numbers start at 1.
+pub fn fragment_offset(first: u32, fragment_size: u16) -> u64 {
+    (first.to_u64() - 1) * fragment_size.to_u64()
+}
+
+/// The octets of `n` consecutive fragments from `first` in a sample of `sample_size`: whole
+/// fragments, and a shorter last one.
+pub fn fragment_len(first: u32, n: u16, fragment_size: u16, sample_size: u32) -> u64 {
+    let end = fragment_offset(first, fragment_size) + n.to_u64() * fragment_size.to_u64()
+    if end > sample_size.to_u64() {
+        sample_size.to_u64() - fragment_offset(first, fragment_size)
+    } else {
+        n.to_u64() * fragment_size.to_u64()
+    }
+}
+
 /// The next count of a HEARTBEAT or ACKNACK; 0 is never used.
 fn next_count(c: u32) -> u32 {
     if c == 4294967295 { 1 } else { c + 1 }

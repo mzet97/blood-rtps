@@ -34,6 +34,10 @@ pub const FLAG_D: u8 = 0x04
 pub const FLAG_K: u8 = 0x08
 /// DATA: the payload does not use the standard representation.
 pub const FLAG_N: u8 = 0x10
+/// DATA_FRAG (§ 9.4.5.5): the payload is a serialized key value — the key flag sits at 0x04
+/// here, not at 0x08 as in DATA — and the non-standard payload flag at 0x08.
+pub const FLAG_FRAG_K: u8 = 0x04
+pub const FLAG_FRAG_N: u8 = 0x08
 /// HEARTBEAT and ACKNACK: no response required. GAP: a filtered count follows.
 pub const FLAG_F: u8 = 0x02
 /// HEARTBEAT: refresh the writer's manual liveliness.
@@ -74,6 +78,9 @@ pub fn submessage_decoded(id: u8) -> bool {
         || id == SM_INFO_DST
         || id == SM_INFO_REPLY
         || id == SM_DATA
+        || id == SM_DATA_FRAG
+        || id == SM_HEARTBEAT_FRAG
+        || id == SM_NACK_FRAG
 }
 
 /// SerializedPayload (§ 9.4.2.12, § 10.2): four octets of encapsulation header, then the
@@ -123,6 +130,18 @@ pub enum Submessage {
     Heartbeat { reader_id: EntityId, writer_id: EntityId, first_sn: SequenceNumber, last_sn: SequenceNumber, count: u32, is_final: bool, liveliness: bool }
     AckNack { reader_id: EntityId, writer_id: EntityId, reader_sn_state: SequenceNumberSet, count: u32, is_final: bool }
     Gap { reader_id: EntityId, writer_id: EntityId, gap_start: SequenceNumber, gap_list: SequenceNumberSet }
+    /// DATA_FRAG (§ 9.4.5.5): fragments `fragment_starting_num ..` — `fragments_in_submessage`
+    /// of them — of the sample `sample_size` octets long that the writer cut into fragments of
+    /// `fragment_size`. `payload` is exactly those fragments, a byte range of the sample and
+    /// so possibly shorter than the four-octet encapsulation header; `payload_is_key` for a key
+    /// value (K).
+    DataFrag { reader_id: EntityId, writer_id: EntityId, writer_sn: SequenceNumber, fragment_starting_num: u32, fragments_in_submessage: u16, fragment_size: u16, sample_size: u32, inline_qos: Vec<Parameter>, payload: [u8], payload_is_key: bool }
+    /// HEARTBEAT_FRAG (§ 9.4.5.8): the writer has every fragment of `writer_sn` up to
+    /// `last_fragment_num`.
+    HeartbeatFrag { reader_id: EntityId, writer_id: EntityId, writer_sn: SequenceNumber, last_fragment_num: u32, count: u32 }
+    /// NACK_FRAG (§ 9.4.5.14): the reader lacks the fragments of `writer_sn` that are members
+    /// of `fragment_number_state` (Table 8.50).
+    NackFrag { reader_id: EntityId, writer_id: EntityId, writer_sn: SequenceNumber, fragment_number_state: FragmentNumberSet, count: u32 }
     /// A kind this version does not decode: vendor-specific, reserved, or a later minor version.
     Unknown { id: u8, flags: u8, body: [u8] }
     /// A known kind whose content violates the protocol. `error` says how; never delivered as data.
@@ -187,6 +206,12 @@ pub fn Submessage.text(s: Submessage) -> str {
         .Heartbeat { reader_id, writer_id, first_sn, last_sn, count, is_final, liveliness } => "heartbeat ${EntityId.text(writer_id)} ${SequenceNumber.text(first_sn)}..${SequenceNumber.text(last_sn)} -> ${EntityId.text(reader_id)} count $count final $is_final live $liveliness",
         .AckNack { reader_id, writer_id, reader_sn_state, count, is_final } => "acknack ${EntityId.text(reader_id)} -> ${EntityId.text(writer_id)} base ${SequenceNumber.text(reader_sn_state.base())} bits ${reader_sn_state.num_bits()} count $count final $is_final",
         .Gap { reader_id, writer_id, gap_start, gap_list } => "gap ${EntityId.text(writer_id)} from ${SequenceNumber.text(gap_start)} -> ${EntityId.text(reader_id)} base ${SequenceNumber.text(gap_list.base())} bits ${gap_list.num_bits()}",
+        .DataFrag { reader_id, writer_id, writer_sn, fragment_starting_num, fragments_in_submessage, fragment_size, sample_size, inline_qos, payload, payload_is_key } => {
+            let kind = if payload_is_key { "key" } else { "data" }
+            "data-frag ${EntityId.text(writer_id)} sn ${SequenceNumber.text(writer_sn)} frag $fragment_starting_num+$fragments_in_submessage -> ${EntityId.text(reader_id)} size $sample_size of $fragment_size qos ${inline_qos.len()} $kind ${payload.len()}"
+        },
+        .HeartbeatFrag { reader_id, writer_id, writer_sn, last_fragment_num, count } => "heartbeat-frag ${EntityId.text(writer_id)} sn ${SequenceNumber.text(writer_sn)} last $last_fragment_num -> ${EntityId.text(reader_id)} count $count",
+        .NackFrag { reader_id, writer_id, writer_sn, fragment_number_state, count } => "nack-frag ${EntityId.text(reader_id)} -> ${EntityId.text(writer_id)} sn ${SequenceNumber.text(writer_sn)} base ${fragment_number_state.base()} bits ${fragment_number_state.num_bits()} count $count",
         .Unknown { id, flags, body } => "unknown ${submessage_name(id)} id $id flags $flags len ${body.len()}",
         .Invalid { id, flags, body, error } => "invalid ${submessage_name(id)} id $id flags $flags len ${body.len()} error $error",
     }
@@ -318,6 +343,15 @@ priv fn decode_body(mut c: Cursor, data: [u8], at: u64, id: u8, flags: u8, len: 
     if id == SM_DATA {
         need(c, 20)?
     }
+    if id == SM_DATA_FRAG {
+        need(c, 32)?
+    }
+    if id == SM_HEARTBEAT_FRAG {
+        need(c, 24)?
+    }
+    if id == SM_NACK_FRAG {
+        need(c, 24)?
+    }
     if id == SM_PAD {
         return Submessage.Pad { length: len }
     }
@@ -367,6 +401,74 @@ priv fn decode_body(mut c: Cursor, data: [u8], at: u64, id: u8, flags: u8, len: 
         let gap_start = read_sn(mut c)?
         let gap_list = read_snset(mut c)?
         return Submessage.Gap { reader_id, writer_id, gap_start, gap_list }
+    }
+    // HEARTBEAT_FRAG (§ 9.4.5.8): readerId, writerId, writerSN, lastFragmentNum, count.
+    if id == SM_HEARTBEAT_FRAG {
+        let reader_id = read_entity(mut c)?
+        let writer_id = read_entity(mut c)?
+        let writer_sn = read_sn(mut c)?
+        if !writer_sn.is_valid() {
+            fail Error.InvalidSequenceNumber { at: at + 12 }
+        }
+        let last_at = cur_pos(c)
+        let last_fragment_num = read_u32(mut c)?
+        if last_fragment_num == 0 {
+            fail Error.InvalidFragment { at: last_at }
+        }
+        let count = read_u32(mut c)?
+        return Submessage.HeartbeatFrag { reader_id, writer_id, writer_sn, last_fragment_num, count }
+    }
+    // NACK_FRAG (§ 9.4.5.14): readerId, writerId, writerSN, a FragmentNumberSet, count.
+    if id == SM_NACK_FRAG {
+        let reader_id = read_entity(mut c)?
+        let writer_id = read_entity(mut c)?
+        let writer_sn = read_sn(mut c)?
+        if !writer_sn.is_valid() {
+            fail Error.InvalidSequenceNumber { at: at + 12 }
+        }
+        let fragment_number_state = read_fragset(mut c)?
+        let count = read_u32(mut c)?
+        return Submessage.NackFrag { reader_id, writer_id, writer_sn, fragment_number_state, count }
+    }
+    // DATA_FRAG (§ 9.4.5.5): flags |X|X|X|X|N|K|Q|E|. octetsToInlineQos is 28 counted from
+    // the readerId, as every implementation writes it; 32 counted from the content.
+    if id == SM_DATA_FRAG {
+        let extra_flags = read_u16(mut c)?
+        if extra_flags != 0 {
+            fail Error.IncompatibleFlags { at, id, flags }
+        }
+        let inline_offset = read_u16(mut c)?
+        if inline_offset != 28 && inline_offset != 32 {
+            fail Error.BadInlineQosOffset { at: at + 6, value: inline_offset }
+        }
+        let reader_id = read_entity(mut c)?
+        let writer_id = read_entity(mut c)?
+        let writer_sn = read_sn(mut c)?
+        if !writer_sn.is_valid() {
+            fail Error.InvalidSequenceNumber { at: at + 12 }
+        }
+        let frag_at = cur_pos(c)
+        let fragment_starting_num = read_u32(mut c)?
+        let fragments_in_submessage = read_u16(mut c)?
+        let fragment_size = read_u16(mut c)?
+        let sample_size = read_u32(mut c)?
+        // Table 8.42: positive numbers, a fragment size within the sample and fragments that
+        // exist: fragmentStartingNum is at most the number the sample was cut into.
+        if fragment_starting_num == 0 || fragments_in_submessage == 0 || fragment_size == 0 || fragment_size.to_u32() > sample_size {
+            fail Error.InvalidFragment { at: frag_at }
+        }
+        if (fragment_starting_num + fragments_in_submessage.to_u32() - 1).to_u64() > fragment_count(sample_size.to_u64(), fragment_size).to_u64() {
+            fail Error.InvalidFragment { at: frag_at }
+        }
+        let inline_qos = if (flags & FLAG_Q) != 0 { decode_parameters(mut c, data, mut stats)? } else { Vec.new<Parameter>() }
+        let n = cur_left(c)
+        // The payload holds at most fragmentsInSubmessage fragments and ends within the sample.
+        let offset = (fragment_starting_num.to_u64() - 1) * fragment_size.to_u64()
+        if n == 0 || n > fragments_in_submessage.to_u64() * fragment_size.to_u64() || offset + n > sample_size.to_u64() {
+            fail Error.InvalidFragment { at: frag_at }
+        }
+        let payload = take_from(mut c, data, n)?
+        return Submessage.DataFrag { reader_id, writer_id, writer_sn, fragment_starting_num, fragments_in_submessage, fragment_size, sample_size, inline_qos, payload, payload_is_key: (flags & FLAG_FRAG_K) != 0 }
     }
     // DATA (§ 9.4.5.4): flags |X|X|X|N|K|D|Q|E|
     let data_flag = (flags & FLAG_D) != 0
@@ -470,6 +572,13 @@ priv fn header_of(sub: Submessage, little: bool) -> (u8, u8) {
             (SM_ACKNACK, e | f)
         },
         .Gap { .. } => (SM_GAP, e),
+        .DataFrag { inline_qos, payload_is_key, .. } => {
+            let q = if inline_qos.len() > 0 { FLAG_Q } else { 0 }
+            let k = if payload_is_key { FLAG_FRAG_K } else { 0 }
+            (SM_DATA_FRAG, e | q | k)
+        },
+        .HeartbeatFrag { .. } => (SM_HEARTBEAT_FRAG, e),
+        .NackFrag { .. } => (SM_NACK_FRAG, e),
         .Unknown { id, flags, .. } => (id, flags),
         .Invalid { id, flags, .. } => (id, flags),
     }
@@ -542,6 +651,61 @@ priv fn write_content(mut out: Vec<u8>, sub: Submessage, little: bool) fails { E
             push_entity(mut out, writer_id)
             push_sn(mut out, little, gap_start)
             push_snset(mut out, little, gap_list)?
+        },
+        // The same validity the decoder applies (Table 8.42), so that nothing is sent that a
+        // conforming reader would discard. `at` is the submessage's fragmentStartingNum.
+        .DataFrag { reader_id, writer_id, writer_sn, fragment_starting_num, fragments_in_submessage, fragment_size, sample_size, inline_qos, payload, .. } => {
+            let sub_at = out.len() - 4
+            if !writer_sn.is_valid() {
+                fail Error.InvalidSequenceNumber { at: sub_at + 12 }
+            }
+            if fragment_starting_num == 0 || fragments_in_submessage == 0 || fragment_size == 0 || fragment_size.to_u32() > sample_size {
+                fail Error.InvalidFragment { at: sub_at + 24 }
+            }
+            if (fragment_starting_num + fragments_in_submessage.to_u32() - 1).to_u64() > fragment_count(sample_size.to_u64(), fragment_size).to_u64() {
+                fail Error.InvalidFragment { at: sub_at + 24 }
+            }
+            let offset = (fragment_starting_num.to_u64() - 1) * fragment_size.to_u64()
+            if payload.len() == 0 || payload.len() > fragments_in_submessage.to_u64() * fragment_size.to_u64() || offset + payload.len() > sample_size.to_u64() {
+                fail Error.InvalidFragment { at: sub_at + 24 }
+            }
+            push_u16(mut out, little, 0)
+            push_u16(mut out, little, 28)
+            push_entity(mut out, reader_id)
+            push_entity(mut out, writer_id)
+            push_sn(mut out, little, writer_sn)
+            push_u32(mut out, little, fragment_starting_num)
+            push_u16(mut out, little, fragments_in_submessage)
+            push_u16(mut out, little, fragment_size)
+            push_u32(mut out, little, sample_size)
+            if inline_qos.len() > 0 {
+                encode_parameters(mut out, little, inline_qos.view_of())?
+            }
+            out.push_bytes(payload)
+        },
+        .HeartbeatFrag { reader_id, writer_id, writer_sn, last_fragment_num, count } => {
+            let sub_at = out.len() - 4
+            if !writer_sn.is_valid() {
+                fail Error.InvalidSequenceNumber { at: sub_at + 12 }
+            }
+            if last_fragment_num == 0 {
+                fail Error.InvalidFragment { at: sub_at + 20 }
+            }
+            push_entity(mut out, reader_id)
+            push_entity(mut out, writer_id)
+            push_sn(mut out, little, writer_sn)
+            push_u32(mut out, little, last_fragment_num)
+            push_u32(mut out, little, count)
+        },
+        .NackFrag { reader_id, writer_id, writer_sn, fragment_number_state, count } => {
+            if !writer_sn.is_valid() {
+                fail Error.InvalidSequenceNumber { at: out.len() + 8 }
+            }
+            push_entity(mut out, reader_id)
+            push_entity(mut out, writer_id)
+            push_sn(mut out, little, writer_sn)
+            push_fragset(mut out, little, fragment_number_state)?
+            push_u32(mut out, little, count)
         },
         .Unknown { body, .. } => out.push_bytes(body),
         .Invalid { body, .. } => out.push_bytes(body),

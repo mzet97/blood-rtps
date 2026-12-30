@@ -402,6 +402,140 @@ pub fn SequenceNumberSet.cloned(s: SequenceNumberSet) -> SequenceNumberSet {
     out
 }
 
+/// FragmentNumberSet (§ 8.3.5.7, § 9.4.2.8): a bitmapBase plus a bitmap in which the leftmost
+/// bit is the base, read exactly as a SequenceNumberSet. Fragment numbers start at 1 and the
+/// members lie within a range shorter than 256. `words` holds (num_bits + 31) / 32 words.
+pub struct FragmentNumberSet {
+    base: u32
+    num_bits: u32
+    words: Vec<u32>
+}
+
+/// Largest bitmap a valid set holds: the range of 256 fragment numbers (§ 8.3.5.7).
+pub const FRAGMENT_NUMBER_SET_MAX_BITS: u32 = 256
+
+/// A set with no members: base 1 and an empty bitmap.
+pub fn FragmentNumberSet.empty() -> FragmentNumberSet {
+    FragmentNumberSet { base: 1, num_bits: 0, words: [] }
+}
+
+/// An empty set whose bitmap starts at `base`, which must be a fragment number: at least 1.
+pub fn FragmentNumberSet.from_base(base: u32) -> Option<FragmentNumberSet> {
+    if base == 0 {
+        return .None
+    }
+    .Some(FragmentNumberSet { base, num_bits: 0, words: [] })
+}
+
+pub fn FragmentNumberSet.base(s: FragmentNumberSet) -> u32 {
+    s.base
+}
+
+pub fn FragmentNumberSet.num_bits(s: FragmentNumberSet) -> u32 {
+    s.num_bits
+}
+
+/// The bitmap words as sent on the wire.
+pub fn FragmentNumberSet.words(s: FragmentNumberSet) -> [u32] {
+    s.words.view_of()
+}
+
+/// The same members in a bitmap of `num_bits` bits, at most FRAGMENT_NUMBER_SET_MAX_BITS:
+/// zero words extend it and members beyond are dropped.
+pub fn FragmentNumberSet.resized(s: FragmentNumberSet, num_bits: u32) -> FragmentNumberSet {
+    let n = if num_bits > FRAGMENT_NUMBER_SET_MAX_BITS { FRAGMENT_NUMBER_SET_MAX_BITS } else { num_bits }
+    let out = FragmentNumberSet { base: s.base, num_bits: n, words: Vec.filled<u32>((n.to_u64() + 31) / 32, 0) }
+    for f in s.items() {
+        if f - s.base < n {
+            out.insert(f)
+        }
+    }
+    out
+}
+
+/// Adds `n` and returns true when the set changed: false for a member already present, a
+/// number below the base, zero, or one that would grow the range past 256.
+pub fn FragmentNumberSet.insert(mut s: FragmentNumberSet, n: u32) -> bool {
+    if n == 0 || n < s.base {
+        return false
+    }
+    let index = (n - s.base).to_u64()
+    if index >= FRAGMENT_NUMBER_SET_MAX_BITS.to_u64() {
+        return false
+    }
+    let w = index / 32
+    let mask = BIT31 >> (index % 32).to_u32()
+    if w < s.words.len() && (s.words[w] & mask) != 0 {
+        return false
+    }
+    let needed = (index + 1).to_u32()
+    if needed > s.num_bits {
+        s.num_bits = needed
+    }
+    while s.words.len() < (s.num_bits.to_u64() + 31) / 32 {
+        s.words.push(0)
+    }
+    s.words[w] = s.words[w] | mask
+    true
+}
+
+pub fn FragmentNumberSet.contains(s: FragmentNumberSet, n: u32) -> bool {
+    if n == 0 || n < s.base {
+        return false
+    }
+    let index = (n - s.base).to_u64()
+    if index >= s.num_bits.to_u64() {
+        return false
+    }
+    let w = index / 32
+    if w >= s.words.len() {
+        return false
+    }
+    (s.words[w] & (BIT31 >> (index % 32).to_u32())) != 0
+}
+
+pub fn FragmentNumberSet.is_empty(s: FragmentNumberSet) -> bool {
+    for w in s.words {
+        if w != 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// The members, in increasing order. Numbers past what a u32 holds are not members.
+pub fn FragmentNumberSet.items(s: FragmentNumberSet) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new<u32>()
+    for i in 0..s.num_bits.to_u64() {
+        let n = s.base.to_u64() + i
+        if n < 4294967296 && s.contains(n.to_u32()) {
+            out.push(n.to_u32())
+        }
+    }
+    out
+}
+
+/// The number of members.
+pub fn FragmentNumberSet.count(s: FragmentNumberSet) -> u64 {
+    let n: u64 = 0
+    for w in s.words {
+        n += popcount32(w)
+    }
+    n
+}
+
+/// The same members in a set of its own.
+pub fn FragmentNumberSet.cloned(s: FragmentNumberSet) -> FragmentNumberSet {
+    let out = match FragmentNumberSet.from_base(s.base) {
+        .Some(b) => b,
+        .None => FragmentNumberSet.empty(),
+    }
+    for f in s.items() {
+        out.insert(f)
+    }
+    out
+}
+
 fn popcount32(x: u32) -> u64 {
     let v = x
     let n: u64 = 0
@@ -501,12 +635,21 @@ pub enum Error {
     SubmessageOverrun { at: u64, needed: u64, available: u64 }
     /// A known submessage whose body is shorter than its fixed fields.
     SubmessageTooShort { at: u64, id: u8, needed: u64, available: u64 }
-    /// DATA with both D and K set, or with non-zero extraFlags.
+    /// DATA with both D and K set, or with non-zero extraFlags; DATA_FRAG with non-zero extraFlags.
     IncompatibleFlags { at: u64, id: u8, flags: u8 }
-    /// DATA octetsToInlineQos is not 16.
+    /// DATA or DATA_FRAG octetsToInlineQos is neither the value every implementation writes nor
+    /// the same offset counted from the start of the content.
     BadInlineQosOffset { at: u64, value: u16 }
-    /// DATA writerSN is zero, negative or SEQUENCE_NUMBER_UNKNOWN.
+    /// DATA or DATA_FRAG writerSN is zero, negative or SEQUENCE_NUMBER_UNKNOWN.
     InvalidSequenceNumber { at: u64 }
+    /// DATA_FRAG with a zero fragmentStartingNum, fragmentsInSubmessage or fragmentSize, a
+    /// fragmentSize above sampleSize, a fragment that starts beyond the sample or a payload
+    /// longer than fragmentsInSubmessage * fragmentSize (Table 8.42); HEARTBEAT_FRAG with a zero
+    /// lastFragmentNum (Table 8.45). `at` is the offending field.
+    InvalidFragment { at: u64 }
+    /// A FragmentNumberSet with bitmapBase 0, more than 256 bits (§ 8.3.5.7) or a bitmap that
+    /// does not match numBits.
+    InvalidFragmentNumberSet { at: u64 }
     /// A parameter length that is not a multiple of four or runs past the end of the list.
     InvalidParameterList { at: u64 }
     /// A parameter with the must-understand bit (0x4000) that this version does not know.

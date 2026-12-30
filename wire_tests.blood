@@ -753,3 +753,415 @@ test "a parameter list decoded from a payload keeps the known, skips the ignorab
         .Ok(_) => assert false,
     }
 }
+
+// ------------------------------------------------------------------------------------------------
+// Fragmentation: DATA_FRAG, HEARTBEAT_FRAG, NACK_FRAG (§§ 8.3.8.3, 8.3.8.7, 8.3.8.12;
+// 9.4.2.8, 9.4.5.5, 9.4.5.8, 9.4.5.14). Every vector below is written from the diagrams.
+// ------------------------------------------------------------------------------------------------
+
+/// The reader of the fragment vectors: {00 00 01, 04}, a user reader without key.
+fn frag_reader() -> blood_rtps.EntityId {
+    blood_rtps.EntityId { key: [0, 0, 1], kind: 0x04 }
+}
+
+/// The writer of the fragment vectors: {00 00 01, 03}, a user writer without key.
+fn frag_writer() -> blood_rtps.EntityId {
+    blood_rtps.EntityId { key: [0, 0, 1], kind: 0x03 }
+}
+
+/// DATA_FRAG with fragment 1 of a 10-octet sample cut into fragments of 8 octets: flags E,
+/// octetsToNextHeader 40, extraFlags 0, octetsToInlineQos 28 (counted from the readerId),
+/// readerId UNKNOWN, writer {00 00 01, 03}, writerSN 1, fragmentStartingNum 1,
+/// fragmentsInSubmessage 1, fragmentSize 8, sampleSize 10, then the eight octets of the
+/// fragment. 44 octets, header included.
+fn datafrag_1_le() -> [u8; 44] {
+    b"\x16\x01\x28\x00\x00\x00\x1c\x00\x00\x00\x00\x00\x00\x00\x01\x03\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x08\x00\x0a\x00\x00\x00\x00\x01\x00\x00\xaa\xbb\xcc\xdd"
+}
+
+/// HEARTBEAT_FRAG from the writer to all readers: writerSN 1, lastFragmentNum 3, count 7.
+/// 28 octets, header included: flags E, octetsToNextHeader 24.
+fn heartbeatfrag_le() -> [u8; 28] {
+    b"\x13\x01\x18\x00\x00\x00\x00\x00\x00\x00\x01\x03\x00\x00\x00\x00\x01\x00\x00\x00\x03\x00\x00\x00\x07\x00\x00\x00"
+}
+
+/// NACK_FRAG from the reader to the writer: writerSN 1, then a FragmentNumberSet whose
+/// bitmapBase is 1 and whose 32 bits have the first and the third set — fragments 1 and 3 are
+/// missing, fragment 2 is not (Table 8.50) — and count 4. 36 octets, header included.
+fn nackfrag_le() -> [u8; 36] {
+    b"\x12\x01\x20\x00\x00\x00\x01\x04\x00\x00\x01\x03\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x20\x00\x00\x00\x00\x00\x00\xa0\x04\x00\x00\x00"
+}
+
+test "DATA_FRAG (9.4.5.5): a hand-built fragment decodes field by field and re-encodes byte for byte" {
+    let bytes = joined(header_52(), datafrag_1_le())
+    let stats = blood_rtps.ParseStats.new()
+    let m = decode(bytes, mut stats)?
+    assert stats.malformed == 0 && stats.invalid_submessages == 0 && stats.unknown_submessages == 0
+    assert m.submessages.len() == 1
+    match m.submessages[0] {
+        .DataFrag { reader_id, writer_id, writer_sn, fragment_starting_num, fragments_in_submessage, fragment_size, sample_size, inline_qos, payload, payload_is_key } => {
+            assert reader_id == blood_rtps.ENTITYID_UNKNOWN
+            assert writer_id == frag_writer()
+            assert writer_sn == blood_rtps.SequenceNumber.from_u64(1)
+            assert fragment_starting_num == 1 && fragments_in_submessage == 1
+            assert fragment_size == 8 && sample_size == 10
+            assert !payload_is_key && inline_qos.len() == 0
+            assert payload.len() == 8
+            assert std.bytes.eq(payload, [0x00, 0x01, 0x00, 0x00, 0xaa, 0xbb, 0xcc, 0xdd])
+        },
+        _ => assert false,
+    }
+    let again = blood_rtps.encode(m, .LittleEndian)?
+    assert std.bytes.eq(again, bytes)
+    assert blood_rtps.Message.text(m).contains("data-frag 00000103 sn 1 frag 1+1 -> unknown size 10 of 8 qos 0 data 8")
+}
+
+test "DATA_FRAG: the Q flag carries an inline QoS list and the K flag a key value (9.4.5.5)" {
+    // flags E | Q, then between sampleSize and the fragment: PID_TOPIC_NAME "t" and PID_SENTINEL.
+    let with_qos: [u8; 60] = b"\x16\x03\x38\x00\x00\x00\x1c\x00\x00\x00\x00\x00\x00\x00\x01\x03\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x08\x00\x0a\x00\x00\x00\x05\x00\x08\x00\x01\x00\x00\x00\x74\x00\x00\x00\x01\x00\x00\x00\x00\x01\x00\x00\xaa\xbb\xcc\xdd"
+    let stats = blood_rtps.ParseStats.new()
+    let m = decode(joined(header_52(), with_qos), mut stats)?
+    assert stats.invalid_submessages == 0
+    match m.submessages[0] {
+        .DataFrag { inline_qos, payload, .. } => {
+            assert inline_qos.len() == 1 && inline_qos[0].id == blood_rtps.PID_TOPIC_NAME
+            assert std.bytes.eq(inline_qos[0].value, [1, 0, 0, 0, 0x74, 0, 0, 0])
+            assert payload.len() == 8 && payload[4] == 0xaa
+        },
+        _ => assert false,
+    }
+    let again = blood_rtps.encode(m, .LittleEndian)?
+    assert std.bytes.eq(again, joined(header_52(), with_qos))
+    // The same fragment with K instead of Q: in DATA_FRAG the key flag is 0x04 (in DATA it is 0x08).
+    let key: [u8; 44] = datafrag_1_le()
+    key[1] = 0x05
+    let m2 = decode(joined(header_52(), key), mut stats)?
+    match m2.submessages[0] {
+        .DataFrag { payload_is_key, inline_qos, .. } => assert payload_is_key && inline_qos.len() == 0,
+        _ => assert false,
+    }
+    assert stats.invalid_submessages == 0
+}
+
+test "HEARTBEAT_FRAG (9.4.5.8) and NACK_FRAG (9.4.5.14) decode field by field and re-encode byte for byte" {
+    let bytes = joined3(header_52(), heartbeatfrag_le(), nackfrag_le())
+    let stats = blood_rtps.ParseStats.new()
+    let m = decode(bytes, mut stats)?
+    assert stats.malformed == 0 && stats.invalid_submessages == 0 && stats.unknown_submessages == 0
+    assert m.submessages.len() == 2
+    match m.submessages[0] {
+        .HeartbeatFrag { reader_id, writer_id, writer_sn, last_fragment_num, count } => {
+            assert reader_id == blood_rtps.ENTITYID_UNKNOWN
+            assert writer_id == frag_writer()
+            assert writer_sn == blood_rtps.SequenceNumber.from_u64(1)
+            assert last_fragment_num == 3 && count == 7
+        },
+        _ => assert false,
+    }
+    match m.submessages[1] {
+        .NackFrag { reader_id, writer_id, writer_sn, fragment_number_state, count } => {
+            assert reader_id == frag_reader()
+            assert writer_id == frag_writer()
+            assert writer_sn == blood_rtps.SequenceNumber.from_u64(1)
+            assert fragment_number_state.base() == 1 && fragment_number_state.num_bits() == 32
+            assert fragment_number_state.contains(1) && fragment_number_state.contains(3)
+            assert !fragment_number_state.contains(2) && !fragment_number_state.contains(4)
+            assert fragment_number_state.count() == 2
+            assert count == 4
+        },
+        _ => assert false,
+    }
+    let again = blood_rtps.encode(m, .LittleEndian)?
+    assert std.bytes.eq(again, bytes)
+    let text = blood_rtps.Message.text(m)
+    assert text.contains("heartbeat-frag 00000103 sn 1 last 3 -> unknown count 7")
+    assert text.contains("nack-frag 00000104 -> 00000103 sn 1 base 1 bits 32 count 4")
+}
+
+test "DATA_FRAG validity (Table 8.42): zero numbers, a fragment beyond the sample, a long payload and a misplaced list are invalid; none delivers" {
+    // Within the submessage: extraFlags at 4, octetsToInlineQos at 6, writerSN at 16,
+    // fragmentStartingNum at 24, fragmentsInSubmessage at 28, fragmentSize at 30.
+    // case 0: fragmentStartingNum 0; 1: fragmentsInSubmessage 0; 2: fragmentSize 0;
+    // 3: fragmentSize 11 above the 10-octet sample; 4: fragment 3 starts at 16, past the sample;
+    // 5: octetsToInlineQos 27; 6: extraFlags not zero; 7: writerSN 0.
+    for case in 0..8 {
+        let bytes: [u8; 44] = datafrag_1_le()
+        if case == 0 {
+            bytes[24] = 0
+        }
+        if case == 1 {
+            bytes[28] = 0
+        }
+        if case == 2 {
+            bytes[30] = 0
+        }
+        if case == 3 {
+            bytes[30] = 11
+        }
+        if case == 4 {
+            bytes[24] = 3
+        }
+        if case == 5 {
+            bytes[6] = 27
+        }
+        if case == 6 {
+            bytes[4] = 1
+        }
+        if case == 7 {
+            bytes[20] = 0
+        }
+        let stats = blood_rtps.ParseStats.new()
+        let m = decode(joined(header_52(), bytes), mut stats)?
+        assert stats.invalid_submessages == 1 && stats.malformed == 0
+        assert delivered(m) == 0
+        match m.submessages[0] {
+            .Invalid { id, error, .. } => {
+                assert id == 0x16
+                match case {
+                    5 => assert error is .BadInlineQosOffset { at: 26, value: 27 },
+                    6 => assert error is .IncompatibleFlags { at: 20, id: 0x16, flags: 0x01 },
+                    7 => assert error is .InvalidSequenceNumber { at: 32 },
+                    _ => assert error is .InvalidFragment { at: 44 },
+                }
+            },
+            _ => assert false,
+        }
+    }
+    // Nine octets of payload for one fragment of eight: the payload exceeds fragmentsInSubmessage * fragmentSize.
+    let long = joined(datafrag_1_le(), [0xff])
+    long[2] = 41
+    let stats = blood_rtps.ParseStats.new()
+    let m = decode(joined(header_52(), long.view_of()), mut stats)?
+    assert stats.invalid_submessages == 1 && delivered(m) == 0
+    match m.submessages[0] {
+        .Invalid { id, error, .. } => {
+            assert id == 0x16
+            assert error is .InvalidFragment { at: 44 }
+        },
+        _ => assert false,
+    }
+    // octetsToInlineQos counted from the start of the content (32) places the list at the same position.
+    let from_content: [u8; 60] = b"\x16\x03\x38\x00\x00\x00\x20\x00\x00\x00\x00\x00\x00\x00\x01\x03\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x08\x00\x0a\x00\x00\x00\x05\x00\x08\x00\x01\x00\x00\x00\x74\x00\x00\x00\x01\x00\x00\x00\x00\x01\x00\x00\xaa\xbb\xcc\xdd"
+    from_content[7] = 0
+    let stats = blood_rtps.ParseStats.new()
+    let m = decode(joined(header_52(), from_content), mut stats)?
+    assert stats.invalid_submessages == 0
+    match m.submessages[0] {
+        .DataFrag { inline_qos, payload, .. } => {
+            assert inline_qos.len() == 1
+            assert payload.len() == 8
+        },
+        _ => assert false,
+    }
+}
+
+test "NACK_FRAG validity (Table 8.50, 8.3.5.7): base 0 and a range beyond 256 bits are invalid; so is a HEARTBEAT_FRAG without a fragment" {
+    // bitmapBase at 20 of the submessage; numBits at 24.
+    let zero_base: [u8; 36] = nackfrag_le()
+    zero_base[20] = 0
+    let wide: [u8; 36] = nackfrag_le()
+    wide[24] = 0x01
+    wide[25] = 0x01
+    let no_frag: [u8; 28] = heartbeatfrag_le()
+    no_frag[20] = 0
+    for case in 0..3 {
+        let stats = blood_rtps.ParseStats.new()
+        let m = if case == 2 {
+            decode(joined(header_52(), no_frag), mut stats)?
+        } else {
+            decode(joined(header_52(), if case == 0 { zero_base } else { wide }), mut stats)?
+        }
+        assert stats.invalid_submessages == 1 && stats.malformed == 0
+        match m.submessages[0] {
+            .Invalid { id, error, .. } => {
+                match case {
+                    0 => {
+                        assert id == 0x12
+                        assert error is .InvalidFragmentNumberSet { at: 40 }
+                    },
+                    1 => {
+                        assert id == 0x12
+                        assert error is .InvalidFragmentNumberSet { at: 44 }
+                    },
+                    _ => {
+                        assert id == 0x13
+                        assert error is .InvalidFragment { at: 40 }
+                    },
+                }
+            },
+            _ => assert false,
+        }
+    }
+    // A body shorter than the fixed fields: 20 octets of HEARTBEAT_FRAG need 24; 26 of DATA_FRAG need 32.
+    let short_hb = heartbeatfrag_le()[..24].to_vec()
+    short_hb[2] = 20
+    let short_df = datafrag_1_le()[..30].to_vec()
+    short_df[2] = 26
+    for case in 0..2 {
+        let stats = blood_rtps.ParseStats.new()
+        let m = if case == 0 {
+            decode(joined(header_52(), short_hb.view_of()), mut stats)?
+        } else {
+            decode(joined(header_52(), short_df.view_of()), mut stats)?
+        }
+        assert stats.invalid_submessages == 1 && stats.malformed == 0
+        match m.submessages[0] {
+            .Invalid { id, error, .. } => {
+                if case == 0 {
+                    assert id == 0x13
+                    assert error is .SubmessageTooShort { at: 20, id: 0x13, needed: 24, available: 20 }
+                } else {
+                    assert id == 0x16
+                    assert error is .SubmessageTooShort { at: 20, id: 0x16, needed: 32, available: 26 }
+                }
+            },
+            _ => assert false,
+        }
+    }
+    // A NACK_FRAG bitmap cut short of its words: bitmapBase at 20 of the submessage.
+    let cut = nackfrag_le()[..30].to_vec()
+    cut[2] = 26
+    let stats = blood_rtps.ParseStats.new()
+    let m = decode(joined(header_52(), cut.view_of()), mut stats)?
+    assert stats.invalid_submessages == 1 && stats.malformed == 0
+    match m.submessages[0] {
+        .Invalid { id, error, .. } => {
+            assert id == 0x12
+            assert error is .InvalidFragmentNumberSet { at: 40 }
+        },
+        _ => assert false,
+    }
+}
+
+test "the three fragment kinds round trip in both byte orders, and the encoder refuses what the decoder rejects" {
+    match blood_rtps.FragmentNumberSet.from_base(5) {
+        .Some(set) => {
+            assert set.insert(5)
+            assert set.insert(7)
+            let frag: Vec<u8> = Vec.with_capacity<u8>(1024)
+            for i in 0..1024 {
+                frag.push(((i * 7 + 3) & 0xff).to_u8())
+            }
+            let m = sample_message()
+            m.push(blood_rtps.Submessage.DataFrag {
+                reader_id: blood_rtps.ENTITYID_UNKNOWN,
+                writer_id: frag_writer(),
+                writer_sn: blood_rtps.SequenceNumber.from_u64(9),
+                fragment_starting_num: 2,
+                fragments_in_submessage: 1,
+                fragment_size: 1024,
+                sample_size: 3000,
+                inline_qos: [],
+                payload: frag.view_of(),
+                payload_is_key: false,
+            })
+            m.push(blood_rtps.Submessage.HeartbeatFrag {
+                reader_id: frag_reader(),
+                writer_id: frag_writer(),
+                writer_sn: blood_rtps.SequenceNumber.from_u64(9),
+                last_fragment_num: 3,
+                count: 11,
+            })
+            m.push(blood_rtps.Submessage.NackFrag {
+                reader_id: frag_reader(),
+                writer_id: frag_writer(),
+                writer_sn: blood_rtps.SequenceNumber.from_u64(9),
+                fragment_number_state: set,
+                count: 12,
+            })
+            let reps: [blood_rtps.Endianness; 2] = [blood_rtps.Endianness.LittleEndian, blood_rtps.Endianness.BigEndian]
+            for rep in reps {
+                let bytes = blood_rtps.encode(m, rep)?
+                let stats = blood_rtps.ParseStats.new()
+                let back = decode(bytes, mut stats)?
+                assert stats.malformed == 0 && stats.invalid_submessages == 0 && stats.unknown_submessages == 0
+                assert back.submessages.len() == 3
+                assert blood_rtps.Message.text(back) == blood_rtps.Message.text(m)
+                let again = blood_rtps.encode(back, rep)?
+                assert std.bytes.eq(again, bytes)
+                // DATA_FRAG header: E, then 1024 octets of fragment after 32 of fixed fields.
+                assert bytes[20] == 0x16
+                assert bytes[21] == if rep == blood_rtps.Endianness.LittleEndian { 0x01 } else { 0x00 }
+                assert bytes.len() == 20 + 4 + 32 + 1024 + 28 + 36
+            }
+        },
+        .None => assert false,
+    }
+    // A full range: 256 fragments missing, eight bitmap words, 64 octets of content.
+    match blood_rtps.FragmentNumberSet.from_base(0) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    let all = blood_rtps.FragmentNumberSet.empty()
+    for n in 1..257 {
+        all.insert(n.to_u32())
+    }
+    let full = sample_message()
+    full.push(blood_rtps.Submessage.NackFrag {
+        reader_id: frag_reader(),
+        writer_id: frag_writer(),
+        writer_sn: blood_rtps.SequenceNumber.from_u64(1),
+        fragment_number_state: all,
+        count: 1,
+    })
+    let bytes = blood_rtps.encode(full, .LittleEndian)?
+    assert bytes.len() == 20 + 4 + 24 + 32 + 4
+    let stats = blood_rtps.ParseStats.new()
+    let back = decode(bytes, mut stats)?
+    match back.submessages[0] {
+        .NackFrag { fragment_number_state, .. } => assert fragment_number_state.count() == 256 && fragment_number_state.contains(256),
+        _ => assert false,
+    }
+    // A DataFrag whose fragment does not exist is not encoded.
+    let beyond = sample_message()
+    beyond.push(blood_rtps.Submessage.DataFrag {
+        reader_id: blood_rtps.ENTITYID_UNKNOWN,
+        writer_id: frag_writer(),
+        writer_sn: blood_rtps.SequenceNumber.from_u64(1),
+        fragment_starting_num: 3,
+        fragments_in_submessage: 1,
+        fragment_size: 8,
+        sample_size: 10,
+        inline_qos: [],
+        payload: [0, 1, 0, 0],
+        payload_is_key: false,
+    })
+    let outcome: Result<Vec<u8>, blood_rtps.Error> = try blood_rtps.encode(beyond, .LittleEndian)
+    match outcome {
+        .Err(e) => assert e is .InvalidFragment { at: 44 },
+        .Ok(_) => assert false,
+    }
+}
+
+test "FragmentNumberSet (8.3.5.7, 9.4.2.8): a base plus 256 bits, the leftmost bit the base, as a SequenceNumberSet" {
+    let empty = blood_rtps.FragmentNumberSet.empty()
+    assert empty.base() == 1 && empty.num_bits() == 0 && empty.is_empty() && empty.words().len() == 0
+    match blood_rtps.FragmentNumberSet.from_base(7) {
+        .Some(s) => {
+            assert s.num_bits() == 0 && s.is_empty()
+            assert s.insert(7)
+            assert s.insert(9)
+            assert s.insert(262)
+            assert !s.insert(6)
+            assert !s.insert(263)
+            assert !s.insert(7)
+            assert s.num_bits() == 256 && s.words().len() == 8
+            assert s.contains(7) && s.contains(9) && s.contains(262) && !s.contains(8) && !s.contains(263)
+            assert s.count() == 3
+            let members: Vec<u32> = Vec.new<u32>()
+            for n in s.items() {
+                members.push(n)
+            }
+            assert members.len() == 3 && members[0] == 7 && members[1] == 9 && members[2] == 262
+            let small = s.resized(4)
+            assert small.num_bits() == 4 && small.words().len() == 1 && small.count() == 2
+            assert small.contains(7) && small.contains(9) && !small.contains(262)
+            let copy = s.cloned()
+            assert copy.num_bits() == 256 && copy.count() == 3 && copy.contains(262)
+        },
+        .None => assert false,
+    }
+    match blood_rtps.FragmentNumberSet.from_base(0) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+}

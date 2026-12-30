@@ -149,6 +149,29 @@ priv fn read_snset(mut c: Cursor) -> SequenceNumberSet fails { Error } {
     SequenceNumberSet { base, num_bits, words }
 }
 
+/// FragmentNumberSet: bitmapBase (u32), numBits, then one bitmap word per 32 bits (§ 9.4.2.8).
+/// A base of 0, more than 256 bits (§ 8.3.5.7) or a bitmap that does not fit is invalid.
+priv fn read_fragset(mut c: Cursor) -> FragmentNumberSet fails { Error } {
+    let at = cur_pos(c)
+    let base = read_u32(mut c)?
+    if base == 0 {
+        fail Error.InvalidFragmentNumberSet { at }
+    }
+    let num_bits = read_u32(mut c)?
+    if num_bits > FRAGMENT_NUMBER_SET_MAX_BITS {
+        fail Error.InvalidFragmentNumberSet { at: at + 4 }
+    }
+    let word_count = (num_bits.to_u64() + 31) / 32
+    if word_count * 4 > cur_left(c) {
+        fail Error.InvalidFragmentNumberSet { at }
+    }
+    let words: Vec<u32> = Vec.with_capacity<u32>(word_count)
+    while words.len() < word_count {
+        words.push(read_u32(mut c)?)
+    }
+    FragmentNumberSet { base, num_bits, words }
+}
+
 priv fn read_locator(mut c: Cursor) -> Locator fails { Error } {
     let kind = read_i32(mut c)?
     let port = read_u32(mut c)?
@@ -211,6 +234,20 @@ priv fn push_snset(mut out: Vec<u8>, little: bool, s: SequenceNumberSet) fails {
         fail Error.InvalidBitmap { at: out.len() }
     }
     push_sn(mut out, little, s.base)
+    push_u32(mut out, little, s.num_bits)
+    for w in s.words {
+        push_u32(mut out, little, w)
+    }
+}
+
+/// Writes a set; the bitmap must have exactly one word per 32 bits of numBits.
+priv fn push_fragset(mut out: Vec<u8>, little: bool, s: FragmentNumberSet) fails { Error } {
+    let at = out.len()
+    let word_count = (s.num_bits.to_u64() + 31) / 32
+    if s.base == 0 || s.num_bits > FRAGMENT_NUMBER_SET_MAX_BITS || s.words.len() != word_count {
+        fail Error.InvalidFragmentNumberSet { at }
+    }
+    push_u32(mut out, little, s.base)
     push_u32(mut out, little, s.num_bits)
     for w in s.words {
         push_u32(mut out, little, w)
