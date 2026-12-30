@@ -34,8 +34,19 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 - The README states the four-octet rule for a `DATA` payload that is not the last submessage.
 
+### Fixed
+- The user ports follow Table 9.8 as written (§ 9.6.2.3): the user unicast port is
+  `PB + DG × domain + d2 + PG × participant` and the user multicast port
+  `PB + DG × domain + d3`; they had d2 and d3 exchanged, so a participant's user port was
+  nine above where the clause puts it (domain 37, index 7: 16675 instead of 16665). The
+  metatraffic unicast port — `spdp_unicast_port`, where SPDP and SEDP listen — was and is
+  `d1`. Found against CycloneDDS, whose metatraffic port of domain 37, index 0 is 16660; the
+  test of the well-known ports now asserts the clause's numbers (7400, 7410, 7401, 7411).
+
 [0.2.0]: https://github.com/mzet97/blood-rtps/releases/tag/v0.2.0
 [0.1.0]: https://github.com/mzet97/blood-rtps/releases/tag/v0.1.0
+
+## [0.1.0] - 2026-12-29
 
 ### Added
 - Wire types of DDSI-RTPS 2.5 over the UDP PSM (§ 9.3, § 9.4): `EntityId` with the kinds of

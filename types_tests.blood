@@ -214,24 +214,26 @@ test "times split a nanosecond count into seconds and a 2^-32 fraction" {
     assert blood_rtps.TIME_INFINITE.seconds == 2147483647
 }
 
-test "well-known ports: PB 7400, DG 250, PG 2, d0 0, d1 10, d2 1, d3 11" {
+test "well-known ports (Table 9.8): PB 7400, DG 250, PG 2, d0 0, d1 10, d2 1, d3 11" {
     let m = blood_rtps.DEFAULT_PORT_MAPPING
     assert m.pb == 7400 && m.dg == 250 && m.pg == 2
     assert m.d0 == 0 && m.d1 == 10 && m.d2 == 1 && m.d3 == 11
+    // SPDP multicast by d0; metatraffic unicast (where SPDP and SEDP go) by d1; user unicast
+    // by d2; user multicast by d3 — the numbers of domain 0, participant 0 in the clause
     assert blood_rtps.PortMapping.spdp_multicast_port(m, 0)? == 7400
     assert blood_rtps.PortMapping.spdp_unicast_port(m, 0, 0)? == 7410
-    assert blood_rtps.PortMapping.user_multicast_port(m, 0)? == 7401
-    assert blood_rtps.PortMapping.user_unicast_port(m, 0, 0)? == 7411
-    // the lab domain
+    assert blood_rtps.PortMapping.user_unicast_port(m, 0, 0)? == 7401
+    assert blood_rtps.PortMapping.user_multicast_port(m, 0)? == 7411
+    // the lab domain: CycloneDDS with participant index 0 listens on 16660 for metatraffic
     assert blood_rtps.PortMapping.spdp_multicast_port(m, 37)? == 16650
     assert blood_rtps.PortMapping.spdp_unicast_port(m, 37, 0)? == 16660
-    assert blood_rtps.PortMapping.user_multicast_port(m, 37)? == 16651
-    assert blood_rtps.PortMapping.user_unicast_port(m, 37, 0)? == 16661
-    // the participant id moves the unicast ports by two
+    assert blood_rtps.PortMapping.user_unicast_port(m, 37, 0)? == 16651
+    assert blood_rtps.PortMapping.user_multicast_port(m, 37)? == 16661
+    // the participant id moves both unicast ports by two
     assert blood_rtps.PortMapping.spdp_unicast_port(m, 37, 3)? == 16666
-    assert blood_rtps.PortMapping.user_unicast_port(m, 37, 3)? == 16667
+    assert blood_rtps.PortMapping.user_unicast_port(m, 37, 3)? == 16657
     // "about 230 domains with up to 120 participants per node"
-    assert blood_rtps.PortMapping.user_unicast_port(m, 230, 119)? == 65149
+    assert blood_rtps.PortMapping.user_unicast_port(m, 230, 119)? == 65139
     let outcome: Result<u16, blood_rtps.Error> = try blood_rtps.PortMapping.spdp_multicast_port(m, 233)
     match outcome {
         .Err(e) => assert e is .PortOutOfRange { port: 65650 },

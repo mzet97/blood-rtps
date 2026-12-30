@@ -75,8 +75,10 @@ let bytes = blood_rtps.encode(m, .LittleEndian)?
 - **Parameter lists:** `PID_*` constants, four-octet alignment, `PID_SENTINEL`, and the two
   bits of Table 9.6: a vendor-specific or unknown parameter without the must-understand bit
   is skipped and counted; one with the bit makes its submessage invalid.
-- **Well-known ports** (§ 9.6.2): `PB + DG × domain + d0..d3 + PG × participant` with the
-  defaults 7400, 250, 2, 0, 10, 1, 11, and the SPDP multicast locator 239.255.0.1.
+- **Well-known ports** (§ 9.6.2.3, Table 9.8) with PB 7400, DG 250, PG 2 and d0 0, d1 10, d2 1,
+  d3 11: SPDP multicast `+ d0`; metatraffic unicast — where SPDP and SEDP listen — `+ d1 +
+  PG × participant`; user unicast `+ d2 + PG × participant`; user multicast `+ d3`; and the
+  SPDP multicast locator 239.255.0.1.
 - **A decoder that cannot run away.** The cursor is bounded by the end of each submessage, so
   nothing reads into the next one; every step advances by at least the four header octets;
   lengths are checked against what the datagram holds before anything is read.

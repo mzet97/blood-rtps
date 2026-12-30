@@ -28,20 +28,22 @@ pub fn PortMapping.spdp_multicast_port(m: PortMapping, domain: u32) -> u16 fails
     port16(m.pb + m.dg * domain + m.d0)?
 }
 
-/// SPDP well-known unicast port, also used by the SEDP endpoints by default:
+/// The metatraffic unicast port of a participant — where its SPDP and SEDP endpoints listen,
+/// and where an SPDP announcement goes to a peer of a known index (§ 9.6.2.3, Table 9.8):
 /// PB + DG * domainId + d1 + PG * participantId.
 pub fn PortMapping.spdp_unicast_port(m: PortMapping, domain: u32, participant: u32) -> u16 fails { Error } {
     port16(m.pb + m.dg * domain + m.d1 + m.pg * participant)?
 }
 
-/// User multicast port: PB + DG * domainId + d2.
+/// User multicast port: PB + DG * domainId + d3.
 pub fn PortMapping.user_multicast_port(m: PortMapping, domain: u32) -> u16 fails { Error } {
-    port16(m.pb + m.dg * domain + m.d2)?
+    port16(m.pb + m.dg * domain + m.d3)?
 }
 
-/// User unicast port: PB + DG * domainId + d3 + PG * participantId.
+/// User unicast port, where the user endpoints of a participant listen:
+/// PB + DG * domainId + d2 + PG * participantId.
 pub fn PortMapping.user_unicast_port(m: PortMapping, domain: u32, participant: u32) -> u16 fails { Error } {
-    port16(m.pb + m.dg * domain + m.d3 + m.pg * participant)?
+    port16(m.pb + m.dg * domain + m.d2 + m.pg * participant)?
 }
 
 /// The default SPDP multicast locator of a domain: 239.255.0.1 on the well-known port.
