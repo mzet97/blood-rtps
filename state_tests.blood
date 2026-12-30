@@ -151,6 +151,17 @@ fn heartbeat_state(a: blood_rtps.Action) -> (u64, u64, u32) {
     }
 }
 
+/// The writer and the reader a HEARTBEAT is for — every reader when the second is None.
+fn heartbeat_targets(a: blood_rtps.Action) -> (blood_rtps.Guid, Option<blood_rtps.Guid>) {
+    match a {
+        .Heartbeat { writer, reader, .. } => (writer, reader),
+        _ => {
+            assert false
+            (writer_guid(0), Option<blood_rtps.Guid>.None)
+        },
+    }
+}
+
 /// Feeds an ACKNACK action back to the writer it addresses.
 fn accept(mut writer: blood_rtps.ReliableWriter, a: blood_rtps.Action) -> Vec<blood_rtps.Action> {
     match a {
@@ -549,6 +560,42 @@ test "nothing is sent before the first sample" {
     assert sn == 1 && acts.len() == 2
     let (first, last, _) = heartbeat_state(acts[1])
     assert first == 1 && last == 1
+}
+
+test "a reader that joins is greeted with a HEARTBEAT of what the writer holds — an empty one before the first sample, directed at that reader" {
+    let w = blood_rtps.ReliableWriter.new(writer_guid(1), 4)
+    w.add_reader(reader_guid(2))
+    w.add_reader(reader_guid(3))
+    // Nothing written yet: firstSN is lastSN + 1 (§ 8.3.8.6), which says where the reader starts.
+    // The period sends nothing; the greeting is the writer's answer to the match.
+    assert w.on_timer().len() == 0
+    let greet = w.greet(reader_guid(2))
+    let (first, last, count) = heartbeat_state(greet)
+    assert first == 1 && last == 0 && count == 1
+    assert heartbeat_targets(greet) == (writer_guid(1), Option<blood_rtps.Guid>.Some(reader_guid(2)))
+    // The reader answers it as it answers any HEARTBEAT — an ACKNACK asking for nothing.
+    let r = blood_rtps.ReliableReader.new(reader_guid(2), writer_guid(1))
+    let answer = r.on_heartbeat(first, last, count)
+    let (base, missing, _) = ack_state(answer[0])
+    assert answer.len() == 1 && base == 1 && missing.len() == 0
+    // After two samples the greeting tells the next reader both are there; the counts go on
+    // from the HEARTBEATs the writes sent.
+    let (_, acts) = w.write(payload(1))
+    let (_, acts2) = w.write(payload(2))
+    let (_, _, c1) = heartbeat_state(acts[1])
+    let (_, _, c2) = heartbeat_state(acts2[1])
+    let (first2, last2, count2) = heartbeat_state(w.greet(reader_guid(3)))
+    assert first2 == 1 && last2 == 2 && count2 == 4 && c1 == 2 && c2 == 3
+    assert acts.len() == 2 && acts2.len() == 2
+    // The first reader, greeted before, learns of the samples from the periodic HEARTBEAT.
+    let beats = w.on_timer()
+    let (first3, last3, count3) = heartbeat_state(beats[0])
+    assert first3 == 1 && last3 == 2 && count3 == 5
+    // A reader that starts after the history is greeted from where it starts: nothing to ask.
+    w.add_reader(reader_guid(4))
+    w.reader_starts_from(reader_guid(4), 3)
+    let (first4, last4, _) = heartbeat_state(w.greet(reader_guid(4)))
+    assert first4 == 3 && last4 == 2
 }
 
 test "a sample keeps the kind of its change: a withdrawal held above a gap is still a withdrawal" {

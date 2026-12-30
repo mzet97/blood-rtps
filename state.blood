@@ -255,7 +255,16 @@ pub fn ReliableWriter.remove_reader(mut w: ReliableWriter, reader: Guid) {
     }
 }
 
-/// The oldest sequence number the history still holds; 0 when it is empty.
+/// The oldest sequence number the history still holds; `last_sn + 1` when it is empty, which
+/// makes an empty range — the HEARTBEAT of a writer with nothing to send (§ 8.3.8.6).
+fn ReliableWriter.oldest_available(w: ReliableWriter) -> u64 {
+    if w.history.is_empty() {
+        return w.last_sn + 1
+    }
+    w.history[0].sn
+}
+
+/// The first sequence number the history still holds; 0 when it is empty.
 pub fn ReliableWriter.first_sn(w: ReliableWriter) -> u64 {
     if w.history.is_empty() {
         return 0
@@ -265,7 +274,30 @@ pub fn ReliableWriter.first_sn(w: ReliableWriter) -> u64 {
 
 fn ReliableWriter.heartbeat(mut w: ReliableWriter, reader: Option<Guid>) -> Action {
     w.heartbeat_count = next_count(w.heartbeat_count)
-    Action.Heartbeat { writer: w.writer, reader, first_sn: w.first_sn(), last_sn: w.last_sn, count: w.heartbeat_count }
+    Action.Heartbeat { writer: w.writer, reader, first_sn: w.oldest_available(), last_sn: w.last_sn, count: w.heartbeat_count }
+}
+
+/// Greets a reader that just matched (§ 8.4.2.2): a HEARTBEAT directed at it saying what the
+/// writer holds for it — empty before the first sample, and for a reader that starts after
+/// the history (`reader_starts_from`) empty from where it starts. It fixes the reader's
+/// starting point before any data follows: CycloneDDS, on the first HEARTBEAT it sees from a
+/// writer, drops whatever it holds below lastSN as not for a reader that joined late (its way
+/// of starting a VOLATILE reader), and a HEARTBEAT processed while a large sample is still
+/// arriving would take the half of it already received. Greeted first with nothing, the reader
+/// takes the next HEARTBEAT as the ordinary one it is.
+pub fn ReliableWriter.greet(mut w: ReliableWriter, reader: Guid) -> Action {
+    w.heartbeat_count = next_count(w.heartbeat_count)
+    let first = match proxy_index(w, reader) {
+        .Some(i) => {
+            if w.readers[i].from_sn > 0 {
+                w.readers[i].from_sn
+            } else {
+                w.oldest_available()
+            }
+        },
+        .None => w.oldest_available(),
+    }
+    Action.Heartbeat { writer: w.writer, reader: .Some(reader), first_sn: first, last_sn: w.last_sn, count: w.heartbeat_count }
 }
 
 /// Stores an alive sample; see .
