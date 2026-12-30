@@ -17,6 +17,8 @@ All notable changes to this project are documented here. The format follows
 - `ReliableWriter.remove_up_to(sn)`: drops the history entries below a number, for a sample whose
   lifespan ended; a reader that asks for them gets a GAP.
 - `MAX_INSTANCES`: how many instances a history keeps apart.
+- `EntityId.is_keyed()`: true for the two user kinds that have a key — a writer with kind 0x02
+  and a reader with kind 0x07 (Table 9.1). A keyed endpoint and a keyless one do not match.
 
 ### Changed
 - **Breaking:** `Action.Data` and `Action.DataFrag` carry `key_hash`, and `Action.Heartbeat`
