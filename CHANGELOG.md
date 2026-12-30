@@ -15,12 +15,15 @@ All notable changes to this project are documented here. The format follows
   `on_data`, `on_heartbeat`, `on_gap`, `missing`, `take`), the `Action` enum (`Data`,
   `Heartbeat`, `AckNack`, `Gap`) and `action_submessage` to put an action on the wire.
 - `SequenceNumberSet.cloned`: the same members in a set of its own.
-- Tests (12): the reader that loses the first sample and gets the repair after `ACKNACK` and
+- `ReliableWriter.reader_starts_from`: a reader that joined after the history began is sent
+  nothing from before the number it starts at; its `ACKNACK` is answered with a `GAP`.
+- Tests (13): the reader that loses the first sample and gets the repair after `ACKNACK` and
   `HEARTBEAT`; out-of-order holding and in-order delivery; stale and unknown `ACKNACK`s; `GAP`
-  for what left the history, one message and several; the late reader; the 256-sample window;
-  a `firstSN` beyond the next expected; nothing before the first sample; every action encoded,
-  decoded and driving the peer in both byte orders; and a seeded run of random datagram losses
-  repaired over the wire in order, nothing delivered twice.
+  for what left the history, one message and several; the late reader; the reader that starts
+  after the history began; the 256-sample window; a `firstSN` beyond the next expected; nothing
+  before the first sample; every action encoded, decoded and driving the peer in both byte
+  orders; and a seeded run of random datagram losses repaired over the wire in order, nothing
+  delivered twice.
 
 ### Changed
 - The README states the four-octet rule for a `DATA` payload that is not the last submessage.

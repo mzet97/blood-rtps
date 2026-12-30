@@ -374,6 +374,47 @@ test "a late reader is sent the whole history after it answers the first heartbe
     assert w.readers[1].ack_count == 1
 }
 
+test "a reader that joins after the history began gets nothing from before the number it starts at: a GAP says so" {
+    let w = blood_rtps.ReliableWriter.new(writer_guid(1), 16)
+    for i in 1..4 {
+        let (_, _) = w.write(payload(i.to_u8()))
+    }
+    let late = reader_guid(3)
+    w.add_reader(late)
+    w.reader_starts_from(late, 4)
+    let (first, last, count) = heartbeat_state(w.on_timer()[0])
+    // The HEARTBEAT is the same for everyone: the history is what it is.
+    assert first == 1 && last == 3 && count == 4
+    let r = blood_rtps.ReliableReader.new(late, writer_guid(1))
+    let ask = r.on_heartbeat(first, last, count)
+    let (base, have, _) = ack_state(ask[0])
+    assert base == 1 && have.len() == 0
+    let all = accept(mut w, ask[0])
+    // Nothing is retransmitted; the three numbers are irrelevant to this reader, and the
+    // reader steps over them.
+    assert all.len() == 1
+    let (start, irrelevant) = gap_state(all[0])
+    assert start == 1 && irrelevant.len() == 2 && irrelevant[0] == 2 && irrelevant[1] == 3
+    apply_gap(mut r, all[0])
+    assert r.last_sn == 3
+    // A number from the start on is answered as for any reader.
+    let (sn, _) = w.write(payload(9))
+    assert sn == 4
+    let again = r.on_heartbeat(1, 4, 5)
+    let one = accept(mut w, again[0])
+    assert one.len() == 1
+    assert_is_data(one[0], .Some(late), 4)
+    // A reader that has part of it gets only what it lacks from its start on.
+    let partial = reader_guid(4)
+    w.add_reader(partial)
+    w.reader_starts_from(partial, 2)
+    let some = w.on_acknack(partial, set_from(3), 1)
+    // Has 2 (base 3), lacks 3 and 4.
+    assert some.len() == 2
+    assert_is_data(some[0], .Some(partial), 3)
+    assert_is_data(some[1], .Some(partial), 4)
+}
+
 test "beyond 256 numbers above a gap nothing is kept and the gap is asked for" {
     let r = blood_rtps.ReliableReader.new(reader_guid(2), writer_guid(1))
     let far = r.on_data(257, payload(1))

@@ -62,6 +62,9 @@ pub struct ReaderProxy {
     pub missing: SequenceNumberSet
     /// Count of that ACKNACK. Lower counts are stale and ignored.
     pub ack_count: u32
+    /// The first number this reader is to be sent: a reader that joined after the history
+    /// began is not sent what was written before it. 0 for the whole history.
+    pub from_sn: u64
 }
 
 /// A reliable writer: a bounded history and one proxy per matched reader.
@@ -99,12 +102,23 @@ fn proxy_index(w: ReliableWriter, reader: Guid) -> Option<u64> {
     .None
 }
 
-/// Starts tracking a reader. Nothing is sent to it until it answers a HEARTBEAT with an
-/// ACKNACK: what it already has is the reader's to say.
+/// Starts tracking a reader, to be sent the whole history. Nothing is sent to it until it
+/// answers a HEARTBEAT with an ACKNACK: what it already has is the reader's to say.
 pub fn ReliableWriter.add_reader(mut w: ReliableWriter, reader: Guid) {
     match proxy_index(w, reader) {
         .Some(_) => (),
-        .None => w.readers.push(ReaderProxy { reader, missing: set_at(w.last_sn + 1), ack_count: 0 }),
+        .None => w.readers.push(ReaderProxy { reader, missing: set_at(w.last_sn + 1), ack_count: 0, from_sn: 0 }),
+    }
+}
+
+/// From where a reader is to be sent: it lacks everything before `from_sn` and that is final
+/// — the answer to its ACKNACK is a GAP for those numbers, not a retransmission. A writer whose
+/// durability is VOLATILE calls this with its last number plus one when the reader joins;
+/// one that keeps its samples for late readers (TRANSIENT_LOCAL) leaves the default.
+pub fn ReliableWriter.reader_starts_from(mut w: ReliableWriter, reader: Guid, from_sn: u64) {
+    match proxy_index(w, reader) {
+        .Some(i) => w.readers[i].from_sn = from_sn,
+        .None => (),
     }
 }
 
@@ -191,13 +205,16 @@ pub fn ReliableWriter.on_acknack(mut w: ReliableWriter, reader: Guid, reader_sn_
     if base > last || first == 0 {
         return out
     }
-    // Below the history, only what the reader has not got is irrelevant.
+    // Below the history, or before the number the reader starts at, only what the reader has
+    // not got is irrelevant.
+    let held = if base < first { first } else { base }
+    let from = if held < w.readers[i].from_sn { w.readers[i].from_sn } else { held }
     let gap_at = base
-    while gap_at < first {
+    while gap_at < from {
         let irrelevant = set_at(gap_at + 1)
         let top = gap_at + 1 + SEQUENCE_NUMBER_SET_MAX_BITS.to_u64()
-        if top > first {
-            top = first
+        if top > from {
+            top = from
         }
         for sn in (gap_at + 1)..top {
             if !reader_sn_state.contains(SequenceNumber.from_u64(sn)) {
@@ -207,7 +224,6 @@ pub fn ReliableWriter.on_acknack(mut w: ReliableWriter, reader: Guid, reader_sn_
         out.push(Action.Gap { reader, writer: w.writer, gap_start: gap_at, irrelevant })
         gap_at = top
     }
-    let from = if base < first { first } else { base }
     for sn in from..(last + 1) {
         if !reader_sn_state.contains(SequenceNumber.from_u64(sn)) {
             out.push(Action.Data { writer: w.writer, reader: .Some(reader), sn })

@@ -10,7 +10,7 @@ no FFI. No socket access lives here: the package encodes and decodes bytes.
 The wire layer is implemented and tested (the 64-byte `DATA` datagram of the DDS
 interoperability brief decoded field by field and re-encoded byte for byte), and so is the
 reliability layer as pure transitions: writer history, per-reader state, `HEARTBEAT`,
-`ACKNACK`, `GAP`, retransmission, in-order delivery above a gap — 36 tests, three of them
+`ACKNACK`, `GAP`, retransmission, in-order delivery above a gap — 38 tests, three of them
 seeded, one of which drives both peers over encoded datagrams with random losses.
 Fragmentation is planned. Pre-alpha: the API can change until 1.0. See
 [CHANGELOG.md](CHANGELOG.md).
@@ -128,7 +128,10 @@ let (samples, r) = r.take()                               // delivered in order,
   lacks and the history still has, and precedes it with a `GAP` for what it lacks and the
   history no longer has (257 numbers per message, several messages for a long stretch). An
   `ACKNACK` with a count lower than the last accepted one, or from an unknown reader, changes
-  nothing.
+  nothing. `reader_starts_from` marks a reader as one that joined after the history began: what
+  was written before its first number is never sent to it — the answer to its `ACKNACK` is a
+  `GAP` — which is what a `VOLATILE` writer owes a late reader (§ 2.2.3.4 of the DDS
+  specification); the default is the whole history.
 - `ReliableReader.on_data` delivers in order and keeps up to 256 samples received above a gap;
   a new gap is asked for at once, once, and every `HEARTBEAT` asks again or confirms.
   `on_heartbeat` treats a `firstSN` beyond the next expected number as "everything before it
