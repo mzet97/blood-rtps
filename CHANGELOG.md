@@ -6,6 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Key hashes as transitions (RTPS 2.5 §§ 8.7.4, 8.7.10, 9.6.4.8): `ReliableWriter.write_keyed(payload,
+  kind, key_hash)` stores a change that belongs to the instance of a KeyHash; the DATA — or the
+  first fragment of it — carries PID_KEY_HASH with the sixteen octets of the KeyHash_t, and so
+  does a repair. `ReliableReader.on_keyed_change` and `ReliableReader.on_keyed_frag` take the hash
+  the inline QoS carried and the delivered `Sample` keeps it (`Sample.key_hash`).
+- `ReliableWriter.assert_liveliness()`: a final HEARTBEAT with the liveliness flag, the form
+  § 8.7.2.2 asks of a MANUAL_BY_TOPIC writer that asserts itself.
+- `ReliableWriter.remove_up_to(sn)`: drops the history entries below a number, for a sample whose
+  lifespan ended; a reader that asks for them gets a GAP.
+- `MAX_INSTANCES`: how many instances a history keeps apart.
+
+### Changed
+- **Breaking:** `Action.Data` and `Action.DataFrag` carry `key_hash`, and `Action.Heartbeat`
+  carries `liveliness`. A change that is not alive and has a key hash is sent as a key value (the
+  K flag).
+- **Breaking:** the history depth holds per instance (`KEEP_LAST`, DDS 1.4 § 2.2.3.18): the oldest
+  sample of an instance that holds more than the depth goes, and a writer without keys has one
+  instance, as before.
+
 ## [0.3.0] - 2026-12-30
 
 ### Added

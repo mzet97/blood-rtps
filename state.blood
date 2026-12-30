@@ -8,7 +8,9 @@ namespace blood_rtps
 // is a plain function: it consumes the event, updates the state in place and returns the
 // submessages the adapter must send. Nothing here reads a socket or a clock; the adapter calls
 // `ReliableWriter.on_timer` when its heartbeat timer fires and `ReliableReader.expire` when an
-// incomplete sample's time may have run out.
+// incomplete sample's time may have run out. A change that belongs to a keyed instance carries
+// the instance's KeyHash (§§ 8.7.4, 8.7.10, 9.6.4.8), and the writer's history keeps its depth
+// per instance.
 
 /// The kind of a change (§ 8.2.3), as the flags of a STATUS_INFO parameter carry them
 /// (§ 9.6.4): an alive sample, a disposed instance, an unregistered instance.
@@ -17,23 +19,30 @@ pub const CHANGE_DISPOSE: u8 = 1
 pub const CHANGE_UNREGISTER: u8 = 2
 
 /// One sample as kept in histories: the writer's sequence number, its SerializedPayload
-/// (encapsulation header included), owned, and the kind of change it is.
+/// (encapsulation header included), owned, the kind of change it is, and the KeyHash of the
+/// instance it belongs to when the writer sent one (§ 9.6.4.8).
 pub struct Sample {
     pub sn: u64
     pub payload: Vec<u8>
     pub kind: u8
+    pub key_hash: Option<[u8; 16]>
 }
 
 /// What a transition asks the adapter to send. `reader: .None` addresses every reader
 /// (readerId ENTITYID_UNKNOWN). For a Data action the adapter fetches the payload with
 /// `ReliableWriter.entry` and builds the submessage with `action_submessage`.
 pub enum Action {
-    Data { writer: Guid, reader: Option<Guid>, sn: u64, kind: u8 }
+    /// `key_hash` is the KeyHash of the instance the change belongs to, when the writer keeps
+    /// one: it travels as PID_KEY_HASH in the inline QoS. A change that is not alive and has a
+    /// key hash carries a key value, not a data value (§ 8.7.4): the K flag says so.
+    Data { writer: Guid, reader: Option<Guid>, sn: u64, kind: u8, key_hash: Option<[u8; 16]> }
     /// Fragments `first ..` — `n` of them — of history entry `sn`, a sample of `sample_size`
     /// octets cut into fragments of `fragment_size` (§ 8.4.14.1). The adapter cuts them out of
-    /// the entry with `action_submessage`.
-    DataFrag { writer: Guid, reader: Option<Guid>, sn: u64, kind: u8, first: u32, n: u16, fragment_size: u16, sample_size: u32 }
-    Heartbeat { writer: Guid, reader: Option<Guid>, first_sn: u64, last_sn: u64, count: u32 }
+    /// the entry with `action_submessage`. The key hash travels with fragment 1 only.
+    DataFrag { writer: Guid, reader: Option<Guid>, sn: u64, kind: u8, key_hash: Option<[u8; 16]>, first: u32, n: u16, fragment_size: u16, sample_size: u32 }
+    /// With `liveliness` the HEARTBEAT asserts the writer's manual liveliness and is final: it
+    /// asks for no answer (§ 8.7.2.2, MANUAL_BY_TOPIC).
+    Heartbeat { writer: Guid, reader: Option<Guid>, first_sn: u64, last_sn: u64, count: u32, liveliness: bool }
     /// The writer has every fragment of `sn` up to `last_fragment_num` (§ 8.3.8.7). It follows
     /// a repair in fragments: a reader may send a NACK_FRAG only in answer to a HEARTBEAT or a
     /// HEARTBEAT_FRAG (§ 8.4.14.1).
@@ -46,6 +55,11 @@ pub enum Action {
 
 /// Samples a reader holds at most above a gap: the 256 numbers of one bitmap (§ 9.4.2.5).
 pub const MAX_PENDING: u64 = 256
+
+/// Instances a writer's history keeps apart: the depth holds per instance (DDS 1.4 § 2.2.3.18,
+/// KEEP_LAST), and beyond this many instances the oldest sample goes whatever its instance. A
+/// writer without keys has one instance.
+pub const MAX_INSTANCES: u64 = 64
 
 /// Fragments sent in answer to one ACKNACK or NACK_FRAG. The rest is asked for again on the
 /// HEARTBEAT_FRAG that follows: the bound on a repair that 8.4.14.1 leaves to implementations.
@@ -283,7 +297,14 @@ pub fn ReliableWriter.first_sn(w: ReliableWriter) -> u64 {
 
 fn ReliableWriter.heartbeat(mut w: ReliableWriter, reader: Option<Guid>) -> Action {
     w.heartbeat_count = next_count(w.heartbeat_count)
-    Action.Heartbeat { writer: w.writer, reader, first_sn: w.oldest_available(), last_sn: w.last_sn, count: w.heartbeat_count }
+    Action.Heartbeat { writer: w.writer, reader, first_sn: w.oldest_available(), last_sn: w.last_sn, count: w.heartbeat_count, liveliness: false }
+}
+
+/// Asserts the writer's liveliness (§ 8.7.2.2, MANUAL_BY_TOPIC): a HEARTBEAT with the Final and
+/// the liveliness flags set, to every reader. Final, it asks for no answer.
+pub fn ReliableWriter.assert_liveliness(mut w: ReliableWriter) -> Action {
+    w.heartbeat_count = next_count(w.heartbeat_count)
+    Action.Heartbeat { writer: w.writer, reader: .None, first_sn: w.oldest_available(), last_sn: w.last_sn, count: w.heartbeat_count, liveliness: true }
 }
 
 /// Greets a reader that just matched (§ 8.4.2.2): a HEARTBEAT directed at it saying what the
@@ -306,26 +327,32 @@ pub fn ReliableWriter.greet(mut w: ReliableWriter, reader: Guid) -> Action {
         },
         .None => w.oldest_available(),
     }
-    Action.Heartbeat { writer: w.writer, reader: .Some(reader), first_sn: first, last_sn: w.last_sn, count: w.heartbeat_count }
+    Action.Heartbeat { writer: w.writer, reader: .Some(reader), first_sn: first, last_sn: w.last_sn, count: w.heartbeat_count, liveliness: false }
 }
 
-/// Stores an alive sample; see .
+/// Stores an alive sample: see `write_change`.
 pub fn ReliableWriter.write(mut w: ReliableWriter, move payload: Vec<u8>) -> (u64, Vec<Action>) {
     ReliableWriter.write_change(mut w, payload, CHANGE_ALIVE)
 }
 
-/// Stores a sample of the given kind of change, evicting the oldest beyond the depth, and
-/// returns its sequence number with what to send: the DATA for every reader — or, when the
-/// sample does not fit the fragment size, its DATA_FRAGs in order (§ 8.4.14.1) — carrying the
-/// kind as STATUS_INFO when it is not an alive sample, and a HEARTBEAT telling them what exists.
+/// Stores a sample of the given kind of change that belongs to no keyed instance.
 pub fn ReliableWriter.write_change(mut w: ReliableWriter, move payload: Vec<u8>, kind: u8) -> (u64, Vec<Action>) {
+    ReliableWriter.write_keyed(mut w, payload, kind, .None)
+}
+
+/// Stores a sample of the given kind of change, belonging to the instance of KeyHash
+/// `key_hash` when it has one, evicting what the depth leaves no room for — the depth holds per
+/// instance, so the oldest sample of an instance that holds more than the depth goes, and the
+/// oldest sample of all beyond MAX_INSTANCES instances — and returns its sequence number with
+/// what to send: the DATA for every reader — or, when the sample does not fit the fragment
+/// size, its DATA_FRAGs in order (§ 8.4.14.1) — carrying the key hash as PID_KEY_HASH and the
+/// kind as STATUS_INFO when it is not an alive sample, and a HEARTBEAT telling them what exists.
+pub fn ReliableWriter.write_keyed(mut w: ReliableWriter, move payload: Vec<u8>, kind: u8, key_hash: Option<[u8; 16]>) -> (u64, Vec<Action>) {
     let sn = w.last_sn + 1
     w.last_sn = sn
     let fragmented = w.fragment_size != 0 && payload.len() > w.fragment_size.to_u64()
-    w.history.push(Sample { sn, payload, kind })
-    while w.history.len() > w.depth {
-        w.history.drop_front(1)
-    }
+    w.history.push(Sample { sn, payload, kind, key_hash })
+    evict(mut w)
     // The sample goes to every reader: each of them is now owed the number.
     for p in mut w.readers {
         p.sent = sn
@@ -335,10 +362,88 @@ pub fn ReliableWriter.write_change(mut w: ReliableWriter, move payload: Vec<u8>,
         // A new sample goes whole: flow control is a repair's concern (8.4.14.1).
         out.append_move(frag_actions(w, .None, sn, 1, ALL_FRAGMENTS))
     } else {
-        out.push(Action.Data { writer: w.writer, reader: .None, sn, kind })
+        out.push(Action.Data { writer: w.writer, reader: .None, sn, kind, key_hash })
     }
     out.push(w.heartbeat(.None))
     (sn, out)
+}
+
+/// How many samples of the instance of `key_hash` the history holds.
+fn instance_count(w: ReliableWriter, key_hash: Option<[u8; 16]>) -> u64 {
+    let n: u64 = 0
+    for s in w.history {
+        if same_key(s.key_hash, key_hash) {
+            n += 1
+        }
+    }
+    n
+}
+
+fn same_key(a: Option<[u8; 16]>, b: Option<[u8; 16]>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => {
+            let i: u64 = 0
+            let same = true
+            while i < 16 && same {
+                if x[i] != y[i] {
+                    same = false
+                }
+                i += 1
+            }
+            same
+        },
+        _ => false,
+    }
+}
+
+/// Applies the depth per instance, then the bound of the history as a whole.
+fn evict(mut w: ReliableWriter) {
+    let again = true
+    while again {
+        again = false
+        // The history is in order: the first sample of an instance that holds too many is
+        // that instance's oldest.
+        let i: u64 = 0
+        while i < w.history.len() {
+            if instance_count(w, w.history[i].key_hash) > w.depth {
+                w.history.try_remove(i)
+                again = true
+                break
+            }
+            i += 1
+        }
+    }
+    while w.history.len() > w.depth * MAX_INSTANCES {
+        w.history.drop_front(1)
+    }
+}
+
+/// Drops every history entry below `sn` — a sample whose lifespan ended — and tells how many
+/// went. A reader that asks for one of them is answered with a GAP, as for any sample the
+/// history no longer holds.
+pub fn ReliableWriter.remove_up_to(mut w: ReliableWriter, sn: u64) -> u64 {
+    let dropped: u64 = 0
+    let i: u64 = 0
+    while i < w.history.len() {
+        if w.history[i].sn < sn {
+            w.history.try_remove(i)
+            dropped += 1
+        } else {
+            i += 1
+        }
+    }
+    dropped
+}
+
+/// The KeyHash of history entry `sn`.
+fn history_key(w: ReliableWriter, sn: u64) -> Option<[u8; 16]> {
+    for s in w.history {
+        if s.sn == sn {
+            return s.key_hash
+        }
+    }
+    .None
 }
 
 /// More fragments than any sample has: no bound.
@@ -350,13 +455,14 @@ fn frag_actions(w: ReliableWriter, reader: Option<Guid>, sn: u64, from: u32, bud
     let out: Vec<Action> = Vec.new<Action>()
     let sample_size = sample_size_of(w, sn)
     let kind = history_kind(w, sn)
+    let key_hash = history_key(w, sn)
     let count = fragment_count(sample_size.to_u64(), w.fragment_size)
     let left = budget
     let first = from
     while first <= count && left > 0 {
         let room = count - first + 1
         let n = if room < w.fragments_per_submessage.to_u32() { room } else { w.fragments_per_submessage.to_u32() }
-        out.push(Action.DataFrag { writer: w.writer, reader, sn, kind, first, n: n.to_u16(), fragment_size: w.fragment_size, sample_size })
+        out.push(Action.DataFrag { writer: w.writer, reader, sn, kind, key_hash, first, n: n.to_u16(), fragment_size: w.fragment_size, sample_size })
         first += n
         left -= n.to_u64()
     }
@@ -378,7 +484,7 @@ fn send_sample(mut w: ReliableWriter, reader: Option<Guid>, sn: u64) -> Vec<Acti
             out.push(heartbeat_frag(mut w, reader, sn))
         }
     } else {
-        out.push(Action.Data { writer: w.writer, reader, sn, kind: history_kind(w, sn) })
+        out.push(Action.Data { writer: w.writer, reader, sn, kind: history_kind(w, sn), key_hash: history_key(w, sn) })
     }
     if out.len() > 0 {
         match reader {
@@ -561,7 +667,7 @@ pub fn ReliableWriter.on_nackfrag(mut w: ReliableWriter, reader: Guid, sn: u64, 
             break
         }
         if f >= 1 && f <= count_frags {
-            out.push(Action.DataFrag { writer: w.writer, reader: .Some(reader), sn, kind, first: f, n: 1, fragment_size: w.fragment_size, sample_size })
+            out.push(Action.DataFrag { writer: w.writer, reader: .Some(reader), sn, kind, key_hash: history_key(w, sn), first: f, n: 1, fragment_size: w.fragment_size, sample_size })
             budget -= 1
             sent += 1
         }
@@ -588,6 +694,8 @@ pub struct Part {
     pub have: Vec<u32>
     pub data: Vec<u8>
     pub kind: u8
+    /// The KeyHash the first fragment carried, when it did.
+    pub key_hash: Option<[u8; 16]>
     pub expires_at: u64
 }
 
@@ -846,15 +954,21 @@ pub fn ReliableReader.on_data(mut r: ReliableReader, sn: u64, move payload: Vec<
     ReliableReader.on_change(mut r, sn, payload, CHANGE_ALIVE)
 }
 
-/// The same, for a sample of the given kind of change: a withdrawal (dispose or unregister)
-/// travels like a sample and keeps its kind through a gap.
+/// The same, for a sample of the given kind of change that belongs to no keyed instance.
 pub fn ReliableReader.on_change(mut r: ReliableReader, sn: u64, move payload: Vec<u8>, kind: u8) -> Vec<Action> {
+    ReliableReader.on_keyed_change(mut r, sn, payload, kind, .None)
+}
+
+/// The same, for a sample of the given kind of change that belongs to the instance of KeyHash
+/// `key_hash` when the writer sent one (PID_KEY_HASH): a withdrawal (dispose or unregister)
+/// travels like a sample and keeps its kind and its key hash through a gap.
+pub fn ReliableReader.on_keyed_change(mut r: ReliableReader, sn: u64, move payload: Vec<u8>, kind: u8, key_hash: Option<[u8; 16]>) -> Vec<Action> {
     let out: Vec<Action> = Vec.new<Action>()
     if sn == 0 || sn <= r.last_sn || r.ahead.contains(SequenceNumber.from_u64(sn)) {
         return out
     }
     if sn == r.last_sn + 1 {
-        r.ready.push(Sample { sn, payload, kind })
+        r.ready.push(Sample { sn, payload, kind, key_hash })
         r.last_sn += 1
         deliver_waiting(mut r)
         return out
@@ -862,7 +976,7 @@ pub fn ReliableReader.on_change(mut r: ReliableReader, sn: u64, move payload: Ve
     let was_empty = r.ahead.is_empty()
     if sn - r.last_sn - 1 < SEQUENCE_NUMBER_SET_MAX_BITS.to_u64() && r.pending.len() < MAX_PENDING {
         r.ahead.insert(SequenceNumber.from_u64(sn))
-        r.pending.push(Sample { sn, payload, kind })
+        r.pending.push(Sample { sn, payload, kind, key_hash })
     }
     if was_empty {
         out.push(ask(mut r, sn))
@@ -963,8 +1077,16 @@ pub fn ReliableReader.on_timer(mut r: ReliableReader, now: u64) -> Vec<Action> {
 /// order; a complete sample goes on as a DATA would. Repeats of fragments held are dropped.
 /// A sample above the size limit, or one finding the table full, is refused and counted — the
 /// next HEARTBEAT asks for it whole. Fragments that disagree with the sample held under the
-/// same number are refused too. `now` is the adapter's monotonic nanoseconds.
+/// same number are refused too. `now` is the adapter's monotonic nanoseconds. A sample that
+/// belongs to a keyed instance is offered with `on_keyed_frag`.
 pub fn ReliableReader.on_data_frag(mut r: ReliableReader, sn: u64, first: u32, n: u16, fragment_size: u16, sample_size: u32, kind: u8, bytes: [u8], now: u64) -> Vec<Action> {
+    ReliableReader.on_keyed_frag(mut r, sn, first, n, fragment_size, sample_size, kind, .None, bytes, now)
+}
+
+/// The same, for fragments of a sample that belongs to the instance of KeyHash `key_hash`. The
+/// inline QoS travels with fragment 1 alone (§ 8.4.14.1), so the key hash comes with it,
+/// whenever it arrives; the completed sample keeps it.
+pub fn ReliableReader.on_keyed_frag(mut r: ReliableReader, sn: u64, first: u32, n: u16, fragment_size: u16, sample_size: u32, kind: u8, key_hash: Option<[u8; 16]>, bytes: [u8], now: u64) -> Vec<Action> {
     let out: Vec<Action> = Vec.new<Action>()
     r.frag_stats.received += 1
     if sn == 0 || sn <= r.last_sn || r.ahead.contains(SequenceNumber.from_u64(sn)) {
@@ -990,8 +1112,12 @@ pub fn ReliableReader.on_data_frag(mut r: ReliableReader, sn: u64, first: u32, n
             have: Vec.filled<u32>((count.to_u64() + 31) / 32, 0),
             data: Vec.filled<u8>(sample_size.to_u64(), 0),
             kind,
+            key_hash,
             expires_at: now + r.reassembly_timeout,
         })
+    }
+    if key_hash is .Some(_) {
+        r.parts[idx].key_hash = key_hash
     }
     if r.parts[idx].fragment_size != fragment_size || r.parts[idx].sample_size != sample_size {
         r.frag_stats.inconsistent += 1
@@ -1037,7 +1163,8 @@ pub fn ReliableReader.on_data_frag(mut r: ReliableReader, sn: u64, first: u32, n
         .Some(p) => {
             r.frag_stats.completed += 1
             let held_kind = p.kind
-            out.append_move(move r.on_change(sn, move p.data, held_kind))
+            let held_key = p.key_hash
+            out.append_move(move r.on_keyed_change(sn, move p.data, held_kind, held_key))
         },
         .None => (),
     }
@@ -1118,15 +1245,32 @@ pub fn ReliableReader.take(move r: ReliableReader) -> (Vec<Sample>, ReliableRead
 // The wire
 // ---------------------------------------------------------------------------------------------
 
-/// The inline QoS that says what kind of change a DATA carries: nothing for an alive sample,
-/// STATUS_INFO with its flags otherwise (§ 9.6.4).
-fn status_qos(kind: u8) -> Vec<Parameter> {
+/// The inline QoS of a DATA that belongs to a keyed instance or is not an alive sample
+/// (§ 9.6.4): PID_KEY_HASH with the sixteen octets of the KeyHash_t (§ 9.6.4.8), then
+/// STATUS_INFO with its flags (§ 9.6.4.9); nothing for an unkeyed alive sample.
+fn change_qos(kind: u8, key_hash: Option<[u8; 16]>) -> Vec<Parameter> {
     let out: Vec<Parameter> = Vec.new<Parameter>()
+    match key_hash {
+        .Some(h) => {
+            let v: Vec<u8> = Vec.new<u8>()
+            for b in h {
+                v.push(b)
+            }
+            out.push(Parameter { id: PID_KEY_HASH, value: v })
+        },
+        .None => (),
+    }
     if kind != CHANGE_ALIVE {
         let v: Vec<u8> = [kind]
         out.push(Parameter { id: PID_STATUS_INFO, value: v })
     }
     out
+}
+
+/// Whether the payload of a change is a key value, not a data value (the K flag): so is a
+/// withdrawal of a keyed instance (§ 8.7.4).
+fn is_key_value(kind: u8, key_hash: Option<[u8; 16]>) -> bool {
+    kind != CHANGE_ALIVE && key_hash is .Some(_)
 }
 
 fn addressed(reader: Option<Guid>) -> EntityId {
@@ -1143,7 +1287,7 @@ fn addressed(reader: Option<Guid>) -> EntityId {
 pub fn action_submessage(a: Action, payload: [u8]) -> Result<Submessage, Error> {
     let sub: Result<Submessage, Error> = try {
         match a {
-            .Data { writer, reader, sn, kind } => {
+            .Data { writer, reader, sn, kind, key_hash } => {
                 let p = match SerializedPayload.new(payload) {
                     .Some(p) => p,
                     .None => fail Error.InvalidPayload { at: 0, len: payload.len() },
@@ -1152,25 +1296,25 @@ pub fn action_submessage(a: Action, payload: [u8]) -> Result<Submessage, Error> 
                     reader_id: addressed(reader),
                     writer_id: writer.entity_id,
                     writer_sn: SequenceNumber.from_u64(sn),
-                    inline_qos: status_qos(kind),
+                    inline_qos: change_qos(kind, key_hash),
                     payload: .Some(p),
-                    payload_is_key: false,
+                    payload_is_key: is_key_value(kind, key_hash),
                 }
             },
-            .Heartbeat { writer, reader, first_sn, last_sn, count } => Submessage.Heartbeat {
+            .Heartbeat { writer, reader, first_sn, last_sn, count, liveliness } => Submessage.Heartbeat {
                 reader_id: addressed(reader),
                 writer_id: writer.entity_id,
                 first_sn: SequenceNumber.from_u64(first_sn),
                 last_sn: SequenceNumber.from_u64(last_sn),
                 count,
-                is_final: false,
-                liveliness: false,
+                is_final: liveliness,
+                liveliness,
             },
             // The fragments are cut out of the history entry `payload` — or `payload` is
             // exactly the fragment, as `ReliableWriter.fragment` and a writer without a
             // history hand it over. The inline QoS — the kind of change — travels with
             // fragment 1 only (8.4.14.1).
-            .DataFrag { writer, reader, sn, kind, first, n, fragment_size, sample_size } => {
+            .DataFrag { writer, reader, sn, kind, key_hash, first, n, fragment_size, sample_size } => {
                 let offset = fragment_offset(first, fragment_size)
                 let len = fragment_len(first, n, fragment_size, sample_size)
                 if payload.len() != len && offset + len > payload.len() {
@@ -1184,9 +1328,9 @@ pub fn action_submessage(a: Action, payload: [u8]) -> Result<Submessage, Error> 
                     fragments_in_submessage: n,
                     fragment_size,
                     sample_size,
-                    inline_qos: if first == 1 { status_qos(kind) } else { Vec.new<Parameter>() },
+                    inline_qos: if first == 1 { change_qos(kind, key_hash) } else { Vec.new<Parameter>() },
                     payload: if payload.len() == len { payload } else { payload[offset .. offset + len] },
-                    payload_is_key: false,
+                    payload_is_key: is_key_value(kind, key_hash),
                 }
             },
             .HeartbeatFrag { writer, reader, sn, last_fragment_num, count } => Submessage.HeartbeatFrag {

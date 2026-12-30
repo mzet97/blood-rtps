@@ -766,7 +766,7 @@ test "ReliableWriter.fragment copies the fragment alone, and action_submessage t
         .Some(_) => assert false,
         .None => (),
     }
-    let a = blood_rtps.Action.DataFrag { writer: fw(1), reader: Option<blood_rtps.Guid>.None, sn: 1, kind: blood_rtps.CHANGE_ALIVE, first: 3, n: 1, fragment_size: 8, sample_size: 20 }
+    let a = blood_rtps.Action.DataFrag { writer: fw(1), reader: Option<blood_rtps.Guid>.None, sn: 1, kind: blood_rtps.CHANGE_ALIVE, key_hash: .None, first: 3, n: 1, fragment_size: 8, sample_size: 20 }
     let sub = blood_rtps.action_submessage(a, piece(big(4, 20), 16, 20).view_of())?
     match sub {
         .DataFrag { payload, fragment_starting_num, .. } => assert fragment_starting_num == 3 && same(payload.to_vec(), piece(big(4, 20), 16, 20)),

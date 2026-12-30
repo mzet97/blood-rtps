@@ -832,7 +832,7 @@ test "actions travel as submessages: encoded, decoded, and they drive the peer (
 }
 
 test "a Data action needs the encapsulation header" {
-    let a = blood_rtps.Action.Data { writer: writer_guid(1), reader: .None, sn: 1, kind: blood_rtps.CHANGE_ALIVE }
+    let a = blood_rtps.Action.Data { writer: writer_guid(1), reader: .None, sn: 1, kind: blood_rtps.CHANGE_ALIVE, key_hash: .None }
     let short = blood_rtps.action_submessage(a, [1, 2, 3])
     assert short.is_err()
 }

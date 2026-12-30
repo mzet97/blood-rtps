@@ -1,0 +1,354 @@
+// Keys and liveliness as transitions (RTPS 2.5 §§ 8.7.2.2, 8.7.4, 8.7.10, 9.6.4.8, 9.6.4.9): a
+// change that belongs to a keyed instance carries the instance's KeyHash as PID_KEY_HASH in
+// the inline QoS of its DATA — with its first fragment only when it is fragmented — and a
+// withdrawal carries the STATUS_INFO flags too. The history keeps the depth per instance.
+
+fn kg(prefix_octet: u8, kind: u8) -> blood_rtps.Guid {
+    blood_rtps.Guid {
+        prefix: blood_rtps.GuidPrefix.of([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, prefix_octet]),
+        entity_id: blood_rtps.EntityId { key: [0, 0, 1], kind },
+    }
+}
+
+fn kw(n: u8) -> blood_rtps.Guid {
+    kg(n, blood_rtps.USER_WRITER_WITH_KEY)
+}
+
+fn kr(n: u8) -> blood_rtps.Guid {
+    kg(n, blood_rtps.USER_READER_WITH_KEY)
+}
+
+/// A SerializedPayload of eight octets: CDR_LE encapsulation and one data octet.
+fn kpayload(n: u8) -> Vec<u8> {
+    [0, 1, 0, 0, 0, 0, 0, n]
+}
+
+/// A KeyHash_t whose sixteen octets are all `n`.
+fn khash(n: u8) -> [u8; 16] {
+    [n; 16]
+}
+
+fn hash_is(h: Option<[u8; 16]>, n: u8) -> bool {
+    match h {
+        .Some(a) => {
+            let i: u64 = 0
+            let same = true
+            while i < 16 && same {
+                if a[i] != n {
+                    same = false
+                }
+                i += 1
+            }
+            same
+        },
+        .None => false,
+    }
+}
+
+fn kheader(prefix: blood_rtps.GuidPrefix) -> blood_rtps.MessageHeader {
+    blood_rtps.MessageHeader { version: blood_rtps.PROTOCOL_VERSION, vendor_id: blood_rtps.VENDORID_UNKNOWN, guid_prefix: prefix }
+}
+
+/// The actions on the wire: the payloads are collected first so that they outlive the message.
+fn kemit(actions: Vec<blood_rtps.Action>, prefix: blood_rtps.GuidPrefix, w: blood_rtps.ReliableWriter, rep: blood_rtps.Endianness) -> Vec<u8> fails { blood_rtps.Error } {
+    let held: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    for i in 0..actions.len() {
+        match actions[i] {
+            .Data { sn, .. } => held.push(w.entry(sn) ?? Vec.new<u8>()),
+            .DataFrag { sn, first, n, .. } => held.push(w.fragment(sn, first, n) ?? Vec.new<u8>()),
+            _ => (),
+        }
+    }
+    let m = blood_rtps.Message.new(kheader(prefix))
+    let k = 0
+    for i in 0..actions.len() {
+        match actions[i] {
+            .Data { .. } => {
+                m.push(blood_rtps.action_submessage(actions[i], held[k].view_of())?)
+                k += 1
+            },
+            .DataFrag { .. } => {
+                m.push(blood_rtps.action_submessage(actions[i], held[k].view_of())?)
+                k += 1
+            },
+            _ => m.push(blood_rtps.action_submessage(actions[i], [])?),
+        }
+    }
+    blood_rtps.encode(m, rep)?
+}
+
+fn kdecoded(data: [u8]) -> blood_rtps.Message fails { blood_rtps.Error } {
+    let stats = blood_rtps.ParseStats.new()
+    let m = blood_rtps.decode(data, mut stats)?
+    assert stats.malformed == 0 && stats.invalid_submessages == 0 && stats.unknown_submessages == 0
+    m
+}
+
+/// The KeyHash of a DATA's inline QoS, when it carries one.
+fn inline_hash(inline_qos: Vec<blood_rtps.Parameter>) -> Option<[u8; 16]> {
+    for q in inline_qos {
+        if q.id == blood_rtps.PID_KEY_HASH && q.value.len() >= 16 {
+            let h: [u8; 16] = [0; 16]
+            let i: u64 = 0
+            while i < 16 {
+                h[i] = q.value[i]
+                i += 1
+            }
+            return .Some(h)
+        }
+    }
+    .None
+}
+
+fn history_sns(w: blood_rtps.ReliableWriter) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for s in w.history {
+        out.push(s.sn)
+    }
+    out
+}
+
+test "a keyed change carries its KeyHash as PID_KEY_HASH in its DATA; an unkeyed one carries no inline QoS" {
+    let w = blood_rtps.ReliableWriter.new(kw(1), 4)
+    let (sn, actions) = w.write_keyed(kpayload(7), blood_rtps.CHANGE_ALIVE, .Some(khash(1)))
+    assert sn == 1 && actions.len() == 2
+    match actions[0] {
+        .Data { key_hash, .. } => assert hash_is(key_hash, 1),
+        _ => assert false,
+    }
+    let bytes = kemit(actions, kw(1).prefix, w, blood_rtps.Endianness.LittleEndian)?
+    let m = kdecoded(bytes.view_of())?
+    assert m.submessages.len() == 2
+    match m.submessages[0] {
+        .Data { writer_id, inline_qos, payload_is_key, .. } => {
+            assert writer_id.kind == blood_rtps.USER_WRITER_WITH_KEY
+            assert inline_qos.len() == 1 && inline_qos[0].id == blood_rtps.PID_KEY_HASH
+            // The parameter is the sixteen octets of the KeyHash_t (§ 9.6.4.8).
+            assert inline_qos[0].value.len() == 16 && hash_is(inline_hash(inline_qos), 1)
+            assert !payload_is_key
+        },
+        _ => assert false,
+    }
+    // The same in big endian, as the parameter list of a DATA is written.
+    let bytes_be = kemit(actions, kw(1).prefix, w, blood_rtps.Endianness.BigEndian)?
+    let mb = kdecoded(bytes_be.view_of())?
+    match mb.submessages[0] {
+        .Data { inline_qos, .. } => assert hash_is(inline_hash(inline_qos), 1),
+        _ => assert false,
+    }
+    // An unkeyed change carries no inline QoS.
+    let (_, plain) = w.write(kpayload(8))
+    let pb = kemit(plain, kw(1).prefix, w, blood_rtps.Endianness.LittleEndian)?
+    let mp = kdecoded(pb.view_of())?
+    match mp.submessages[0] {
+        .Data { inline_qos, payload_is_key, .. } => assert inline_qos.len() == 0 && !payload_is_key,
+        _ => assert false,
+    }
+}
+
+test "a disposed keyed change carries PID_KEY_HASH and STATUS_INFO with the dispose flag, and its payload is a key value" {
+    let w = blood_rtps.ReliableWriter.new(kw(1), 4)
+    let (sn, actions) = w.write_keyed(kpayload(9), blood_rtps.CHANGE_DISPOSE, .Some(khash(2)))
+    assert sn == 1
+    let bytes = kemit(actions, kw(1).prefix, w, blood_rtps.Endianness.LittleEndian)?
+    let m = kdecoded(bytes.view_of())?
+    match m.submessages[0] {
+        .Data { inline_qos, payload_is_key, .. } => {
+            assert inline_qos.len() == 2
+            assert inline_qos[0].id == blood_rtps.PID_KEY_HASH && hash_is(inline_hash(inline_qos), 2)
+            assert inline_qos[1].id == blood_rtps.PID_STATUS_INFO && inline_kind(inline_qos) == blood_rtps.CHANGE_DISPOSE
+            assert payload_is_key
+        },
+        _ => assert false,
+    }
+    // An unregister: the same with the unregister flag.
+    let (_, acts2) = w.write_keyed(kpayload(10), blood_rtps.CHANGE_UNREGISTER, .Some(khash(3)))
+    let b2 = kemit(acts2, kw(1).prefix, w, blood_rtps.Endianness.LittleEndian)?
+    let m2 = kdecoded(b2.view_of())?
+    match m2.submessages[0] {
+        .Data { inline_qos, payload_is_key, .. } => {
+            assert inline_qos.len() == 2 && inline_kind(inline_qos) == blood_rtps.CHANGE_UNREGISTER && payload_is_key
+        },
+        _ => assert false,
+    }
+    // Over the wire, the reader keeps the kind and the hash.
+    let r = blood_rtps.ReliableReader.new(kr(2), kw(1))
+    let answered: Vec<blood_rtps.Action> = Vec.new<blood_rtps.Action>()
+    for i in 0..m.submessages.len() {
+        match m.submessages[i] {
+            .Data { writer_sn, inline_qos, payload: .Some(pl), .. } => answered.append_move(r.on_keyed_change(writer_sn.to_u64() ?? 0, pl.bytes.to_vec(), inline_kind(inline_qos), inline_hash(inline_qos))),
+            _ => (),
+        }
+    }
+    assert answered.len() == 0
+    let (samples, _) = r.take()
+    assert samples.len() == 1 && samples[0].kind == blood_rtps.CHANGE_DISPOSE && hash_is(samples[0].key_hash, 2)
+}
+
+test "a fragmented keyed change carries the key hash with its first fragment only; the re-assembled sample keeps it, whatever order the fragments arrive in" {
+    let w = blood_rtps.ReliableWriter.new(kw(1), 4)
+    w.set_fragmentation(64, 1)
+    let big: Vec<u8> = Vec.with_capacity<u8>(200)
+    let i: u64 = 0
+    while i < 200 {
+        big.push((i % 251).to_u8())
+        i += 1
+    }
+    let (sn, actions) = w.write_keyed(big, blood_rtps.CHANGE_ALIVE, .Some(khash(4)))
+    // DATA_FRAGs of 64 octets: four fragments, then the HEARTBEAT.
+    let frags = actions.len() - 1
+    assert frags == 4
+    for i in 0..actions.len() {
+        match actions[i] {
+            .DataFrag { first, key_hash, .. } => {
+                assert hash_is(key_hash, 4)
+                let bytes = kemit([actions[i].clone()], kw(1).prefix, w, blood_rtps.Endianness.LittleEndian)?
+                let m = kdecoded(bytes.view_of())?
+                match m.submessages[0] {
+                    .DataFrag { inline_qos, payload_is_key, .. } => {
+                        if first == 1 {
+                            assert inline_qos.len() == 1 && hash_is(inline_hash(inline_qos), 4) && !payload_is_key
+                        } else {
+                            assert inline_qos.len() == 0
+                        }
+                    },
+                    _ => assert false,
+                }
+            },
+            _ => (),
+        }
+    }
+    // In order.
+    let r = blood_rtps.ReliableReader.new(kr(2), kw(1))
+    let data = kemit(actions, kw(1).prefix, w, blood_rtps.Endianness.LittleEndian)?
+    let m = kdecoded(data.view_of())?
+    let asked: Vec<blood_rtps.Action> = Vec.new<blood_rtps.Action>()
+    for i in 0..m.submessages.len() {
+        match m.submessages[i] {
+            .DataFrag { writer_sn, fragment_starting_num, fragments_in_submessage, fragment_size, sample_size, inline_qos, payload, .. } =>
+                asked.append_move(r.on_keyed_frag(writer_sn.to_u64() ?? 0, fragment_starting_num, fragments_in_submessage, fragment_size, sample_size, inline_kind(inline_qos), inline_hash(inline_qos), payload, 0)),
+            _ => (),
+        }
+    }
+    assert asked.len() == 0
+    let (samples, _) = r.take()
+    assert samples.len() == 1 && hash_is(samples[0].key_hash, 4)
+    // Out of order: the first fragment, which carries the hash, comes last.
+    let r2 = blood_rtps.ReliableReader.new(kr(3), kw(1))
+    let k: u64 = m.submessages.len() - 1
+    while k > 0 {
+        k -= 1
+        match m.submessages[k] {
+            .DataFrag { writer_sn, fragment_starting_num, fragments_in_submessage, fragment_size, sample_size, inline_qos, payload, .. } =>
+                r2.on_keyed_frag(writer_sn.to_u64() ?? 0, fragment_starting_num, fragments_in_submessage, fragment_size, sample_size, inline_kind(inline_qos), inline_hash(inline_qos), payload, 0),
+            _ => (),
+        }
+    }
+    match m.submessages[0] {
+        .DataFrag { writer_sn, fragment_starting_num, fragments_in_submessage, fragment_size, sample_size, inline_qos, payload, .. } =>
+            r2.on_keyed_frag(writer_sn.to_u64() ?? 0, fragment_starting_num, fragments_in_submessage, fragment_size, sample_size, inline_kind(inline_qos), inline_hash(inline_qos), payload, 0),
+        _ => (),
+    }
+    let (samples2, _) = r2.take()
+    assert samples2.len() == 1 && hash_is(samples2[0].key_hash, 4)
+}
+
+test "a key hash survives a gap: a change held above it keeps the hash of its instance" {
+    let r = blood_rtps.ReliableReader.new(kr(2), kw(1))
+    r.on_keyed_change(2, kpayload(2), blood_rtps.CHANGE_ALIVE, .Some(khash(5)))
+    r.on_keyed_change(3, kpayload(3), blood_rtps.CHANGE_DISPOSE, .Some(khash(6)))
+    let (held, r) = r.take()
+    assert held.len() == 0
+    r.on_keyed_change(1, kpayload(1), blood_rtps.CHANGE_ALIVE, .Some(khash(5)))
+    let (samples, _) = r.take()
+    assert samples.len() == 3
+    assert hash_is(samples[0].key_hash, 5) && hash_is(samples[1].key_hash, 5) && hash_is(samples[2].key_hash, 6)
+    assert samples[2].kind == blood_rtps.CHANGE_DISPOSE
+}
+
+test "the history keeps the depth per instance: a third sample of one key evicts that key's oldest, other keys stay" {
+    let w = blood_rtps.ReliableWriter.new(kw(1), 2)
+    let a: Option<[u8; 16]> = .Some(khash(1))
+    let b: Option<[u8; 16]> = .Some(khash(2))
+    let (_, _) = w.write_keyed(kpayload(1), blood_rtps.CHANGE_ALIVE, a)
+    let (_, _) = w.write_keyed(kpayload(2), blood_rtps.CHANGE_ALIVE, a)
+    let (_, _) = w.write_keyed(kpayload(3), blood_rtps.CHANGE_ALIVE, b)
+    assert is_sns(history_sns(w), [1, 2, 3])
+    let (_, _) = w.write_keyed(kpayload(4), blood_rtps.CHANGE_ALIVE, a)
+    assert is_sns(history_sns(w), [2, 3, 4])
+    assert w.first_sn() == 2
+    // A fourth key: two samples of a and b make four, the depth for each.
+    let (_, _) = w.write_keyed(kpayload(5), blood_rtps.CHANGE_ALIVE, b)
+    assert is_sns(history_sns(w), [2, 3, 4, 5])
+    // Without a key every sample is of one instance: the depth bounds them all.
+    let u = blood_rtps.ReliableWriter.new(writer_guid(9), 2)
+    let (_, _) = u.write(kpayload(1))
+    let (_, _) = u.write(kpayload(2))
+    let (_, _) = u.write(kpayload(3))
+    assert is_sns(history_sns(u), [2, 3])
+}
+
+test "the history is bounded as a whole too: beyond depth times MAX_INSTANCES samples, the oldest goes whatever its key" {
+    let w = blood_rtps.ReliableWriter.new(kw(1), 1)
+    let i: u64 = 0
+    while i < blood_rtps.MAX_INSTANCES + 2 {
+        let h: [u8; 16] = [(i + 1).to_u8(); 16]
+        let (_, _) = w.write_keyed(kpayload((i + 1).to_u8()), blood_rtps.CHANGE_ALIVE, .Some(h))
+        i += 1
+    }
+    assert w.history.len() == blood_rtps.MAX_INSTANCES
+    assert w.first_sn() == 3
+}
+
+test "assert_liveliness is a final HEARTBEAT with the liveliness flag, to every reader; the periodic one carries neither" {
+    let w = blood_rtps.ReliableWriter.new(kw(1), 4)
+    let beat = w.assert_liveliness()
+    match beat {
+        .Heartbeat { liveliness, reader, .. } => {
+            assert liveliness && reader is .None
+        },
+        _ => assert false,
+    }
+    let bytes = kemit([beat], kw(1).prefix, w, blood_rtps.Endianness.LittleEndian)?
+    let m = kdecoded(bytes.view_of())?
+    match m.submessages[0] {
+        .Heartbeat { is_final, liveliness, .. } => assert is_final && liveliness,
+        _ => assert false,
+    }
+    let (_, acts) = w.write(kpayload(1))
+    let plain = kemit([acts[1].clone()], kw(1).prefix, w, blood_rtps.Endianness.LittleEndian)?
+    let mp = kdecoded(plain.view_of())?
+    match mp.submessages[0] {
+        .Heartbeat { is_final, liveliness, .. } => assert !is_final && !liveliness,
+        _ => assert false,
+    }
+}
+
+test "remove_up_to drops the history entries below a number; a reader that asks for them gets a GAP" {
+    let w = blood_rtps.ReliableWriter.new(kw(1), 8)
+    let i: u64 = 0
+    let sns: Vec<u64> = Vec.new<u64>()
+    while i < 3 {
+        let (sn, _) = w.write_keyed(kpayload((i + 1).to_u8()), blood_rtps.CHANGE_ALIVE, .None)
+        sns.push(sn)
+        i += 1
+    }
+    let dropped = w.remove_up_to(3)
+    assert dropped == 2 && is_sns(history_sns(w), [3])
+    w.add_reader(kr(2))
+    let missing = sn_set(1, [1, 2])
+    let answer = w.on_acknack(kr(2), missing, 1)
+    let gaps: u64 = 0
+    let gap_start: u64 = 0
+    for a in answer {
+        match a {
+            .Gap { gap_start: s, .. } => {
+                gaps += 1
+                gap_start = s
+            },
+            _ => (),
+        }
+    }
+    assert gaps == 1 && gap_start == 1
+}
+
