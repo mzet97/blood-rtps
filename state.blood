@@ -19,13 +19,15 @@ pub const CHANGE_DISPOSE: u8 = 1
 pub const CHANGE_UNREGISTER: u8 = 2
 
 /// One sample as kept in histories: the writer's sequence number, its SerializedPayload
-/// (encapsulation header included), owned, the kind of change it is, and the KeyHash of the
-/// instance it belongs to when the writer sent one (§ 9.6.4.8).
+/// (encapsulation header included), owned, the kind of change it is, the KeyHash of the
+/// instance it belongs to when the writer sent one (§ 9.6.4.8), and the source timestamp the
+/// writer gave it, as INFO_TS carries it (§ 8.3.8.9) — None when it gave none.
 pub struct Sample {
     pub sn: u64
     pub payload: Vec<u8>
     pub kind: u8
     pub key_hash: Option<[u8; 16]>
+    pub timestamp: Option<Time>
 }
 
 /// What a transition asks the adapter to send. `reader: .None` addresses every reader
@@ -348,10 +350,18 @@ pub fn ReliableWriter.write_change(mut w: ReliableWriter, move payload: Vec<u8>,
 /// size, its DATA_FRAGs in order (§ 8.4.14.1) — carrying the key hash as PID_KEY_HASH and the
 /// kind as STATUS_INFO when it is not an alive sample, and a HEARTBEAT telling them what exists.
 pub fn ReliableWriter.write_keyed(mut w: ReliableWriter, move payload: Vec<u8>, kind: u8, key_hash: Option<[u8; 16]>) -> (u64, Vec<Action>) {
+    ReliableWriter.write_keyed_at(mut w, payload, kind, key_hash, .None)
+}
+
+/// The same, with the source timestamp the writer gives the sample (§ 8.3.8.9): the adapter
+/// sends it as INFO_TS before the DATA — or its first fragment — and the history keeps it, so
+/// that a repair carries it too (`ReliableWriter.timestamp_of`). A sample's lifespan (DDS 1.4
+/// § 2.2.3.16) counts from it.
+pub fn ReliableWriter.write_keyed_at(mut w: ReliableWriter, move payload: Vec<u8>, kind: u8, key_hash: Option<[u8; 16]>, timestamp: Option<Time>) -> (u64, Vec<Action>) {
     let sn = w.last_sn + 1
     w.last_sn = sn
     let fragmented = w.fragment_size != 0 && payload.len() > w.fragment_size.to_u64()
-    w.history.push(Sample { sn, payload, kind, key_hash })
+    w.history.push(Sample { sn, payload, kind, key_hash, timestamp })
     evict(mut w)
     // The sample goes to every reader: each of them is now owed the number.
     for p in mut w.readers {
@@ -434,6 +444,18 @@ pub fn ReliableWriter.remove_up_to(mut w: ReliableWriter, sn: u64) -> u64 {
         }
     }
     dropped
+}
+
+/// The source timestamp of history entry `sn`: what the adapter sends as INFO_TS before the
+/// DATA, or the fragments, of a repair. None when the history no longer holds the entry or the
+/// writer gave it no timestamp.
+pub fn ReliableWriter.timestamp_of(w: ReliableWriter, sn: u64) -> Option<Time> {
+    for s in w.history {
+        if s.sn == sn {
+            return s.timestamp
+        }
+    }
+    .None
 }
 
 /// The KeyHash of history entry `sn`.
@@ -696,6 +718,8 @@ pub struct Part {
     pub kind: u8
     /// The KeyHash the first fragment carried, when it did.
     pub key_hash: Option<[u8; 16]>
+    /// The source timestamp a fragment's INFO_TS gave, when one did.
+    pub timestamp: Option<Time>
     pub expires_at: u64
 }
 
@@ -963,12 +987,18 @@ pub fn ReliableReader.on_change(mut r: ReliableReader, sn: u64, move payload: Ve
 /// `key_hash` when the writer sent one (PID_KEY_HASH): a withdrawal (dispose or unregister)
 /// travels like a sample and keeps its kind and its key hash through a gap.
 pub fn ReliableReader.on_keyed_change(mut r: ReliableReader, sn: u64, move payload: Vec<u8>, kind: u8, key_hash: Option<[u8; 16]>) -> Vec<Action> {
+    ReliableReader.on_keyed_change_at(mut r, sn, payload, kind, key_hash, .None)
+}
+
+/// The same, with the source timestamp an INFO_TS before the DATA gave (§ 8.3.8.9): the
+/// delivered `Sample` keeps it, across a gap too.
+pub fn ReliableReader.on_keyed_change_at(mut r: ReliableReader, sn: u64, move payload: Vec<u8>, kind: u8, key_hash: Option<[u8; 16]>, timestamp: Option<Time>) -> Vec<Action> {
     let out: Vec<Action> = Vec.new<Action>()
     if sn == 0 || sn <= r.last_sn || r.ahead.contains(SequenceNumber.from_u64(sn)) {
         return out
     }
     if sn == r.last_sn + 1 {
-        r.ready.push(Sample { sn, payload, kind, key_hash })
+        r.ready.push(Sample { sn, payload, kind, key_hash, timestamp })
         r.last_sn += 1
         deliver_waiting(mut r)
         return out
@@ -976,7 +1006,7 @@ pub fn ReliableReader.on_keyed_change(mut r: ReliableReader, sn: u64, move paylo
     let was_empty = r.ahead.is_empty()
     if sn - r.last_sn - 1 < SEQUENCE_NUMBER_SET_MAX_BITS.to_u64() && r.pending.len() < MAX_PENDING {
         r.ahead.insert(SequenceNumber.from_u64(sn))
-        r.pending.push(Sample { sn, payload, kind, key_hash })
+        r.pending.push(Sample { sn, payload, kind, key_hash, timestamp })
     }
     if was_empty {
         out.push(ask(mut r, sn))
@@ -1087,6 +1117,13 @@ pub fn ReliableReader.on_data_frag(mut r: ReliableReader, sn: u64, first: u32, n
 /// inline QoS travels with fragment 1 alone (§ 8.4.14.1), so the key hash comes with it,
 /// whenever it arrives; the completed sample keeps it.
 pub fn ReliableReader.on_keyed_frag(mut r: ReliableReader, sn: u64, first: u32, n: u16, fragment_size: u16, sample_size: u32, kind: u8, key_hash: Option<[u8; 16]>, bytes: [u8], now: u64) -> Vec<Action> {
+    ReliableReader.on_keyed_frag_at(mut r, sn, first, n, fragment_size, sample_size, kind, key_hash, bytes, now, .None)
+}
+
+/// The same, with the source timestamp an INFO_TS before this DATA_FRAG gave: the first
+/// fragment carries it in practice, but whichever does sets it, and the completed sample keeps
+/// it.
+pub fn ReliableReader.on_keyed_frag_at(mut r: ReliableReader, sn: u64, first: u32, n: u16, fragment_size: u16, sample_size: u32, kind: u8, key_hash: Option<[u8; 16]>, bytes: [u8], now: u64, timestamp: Option<Time>) -> Vec<Action> {
     let out: Vec<Action> = Vec.new<Action>()
     r.frag_stats.received += 1
     if sn == 0 || sn <= r.last_sn || r.ahead.contains(SequenceNumber.from_u64(sn)) {
@@ -1113,11 +1150,15 @@ pub fn ReliableReader.on_keyed_frag(mut r: ReliableReader, sn: u64, first: u32, 
             data: Vec.filled<u8>(sample_size.to_u64(), 0),
             kind,
             key_hash,
+            timestamp,
             expires_at: now + r.reassembly_timeout,
         })
     }
     if key_hash is .Some(_) {
         r.parts[idx].key_hash = key_hash
+    }
+    if timestamp is .Some(_) {
+        r.parts[idx].timestamp = timestamp
     }
     if r.parts[idx].fragment_size != fragment_size || r.parts[idx].sample_size != sample_size {
         r.frag_stats.inconsistent += 1
@@ -1164,7 +1205,8 @@ pub fn ReliableReader.on_keyed_frag(mut r: ReliableReader, sn: u64, first: u32, 
             r.frag_stats.completed += 1
             let held_kind = p.kind
             let held_key = p.key_hash
-            out.append_move(move r.on_keyed_change(sn, move p.data, held_kind, held_key))
+            let held_ts = p.timestamp
+            out.append_move(move r.on_keyed_change_at(sn, move p.data, held_kind, held_key, held_ts))
         },
         .None => (),
     }

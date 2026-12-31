@@ -19,11 +19,19 @@ All notable changes to this project are documented here. The format follows
 - `MAX_INSTANCES`: how many instances a history keeps apart.
 - `EntityId.is_keyed()`: true for the two user kinds that have a key — a writer with kind 0x02
   and a reader with kind 0x07 (Table 9.1). A keyed endpoint and a keyless one do not match.
+- Source timestamps (§ 8.3.8.9, § 8.2.2): `ReliableWriter.write_keyed_at(payload, kind, key_hash,
+  timestamp)` stores a change with the time the writer gives it, which the adapter sends as
+  INFO_TS; `ReliableWriter.timestamp_of(sn)` gives a repair's; `ReliableReader.on_keyed_change_at`
+  and `ReliableReader.on_keyed_frag_at` take the timestamp an INFO_TS gave, and the delivered
+  `Sample` keeps it across a gap and through re-assembly.
+- `PID_LIVELINESS` (0x001b), `PID_DEADLINE` (0x0023), `PID_LIFESPAN` (0x002b) and
+  `PID_BUILTIN_ENDPOINT_QOS` (0x0077), known to `parameter_known`.
 
 ### Changed
 - **Breaking:** `Action.Data` and `Action.DataFrag` carry `key_hash`, and `Action.Heartbeat`
   carries `liveliness`. A change that is not alive and has a key hash is sent as a key value (the
   K flag).
+- **Breaking:** `Sample` carries `timestamp: Option<Time>`.
 - **Breaking:** the history depth holds per instance (`KEEP_LAST`, DDS 1.4 § 2.2.3.18): the oldest
   sample of an instance that holds more than the depth goes, and a writer without keys has one
   instance, as before.

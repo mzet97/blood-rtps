@@ -13,7 +13,13 @@ pub const PID_TYPE_NAME: u16 = 0x0007
 pub const PID_PROTOCOL_VERSION: u16 = 0x0015
 pub const PID_VENDORID: u16 = 0x0016
 pub const PID_RELIABILITY: u16 = 0x001a
+/// LivelinessQosPolicy: the kind, and the lease duration (§ 9.6.4).
+pub const PID_LIVELINESS: u16 = 0x001b
 pub const PID_DURABILITY: u16 = 0x001d
+/// DeadlineQosPolicy: the period (§ 9.6.4).
+pub const PID_DEADLINE: u16 = 0x0023
+/// LifespanQosPolicy: the duration (§ 9.6.4).
+pub const PID_LIFESPAN: u16 = 0x002b
 pub const PID_UNICAST_LOCATOR: u16 = 0x002f
 pub const PID_MULTICAST_LOCATOR: u16 = 0x0030
 pub const PID_DEFAULT_UNICAST_LOCATOR: u16 = 0x0031
@@ -27,6 +33,8 @@ pub const PID_BUILTIN_ENDPOINT_SET: u16 = 0x0058
 pub const PID_ENDPOINT_GUID: u16 = 0x005a
 pub const PID_KEY_HASH: u16 = 0x0070
 pub const PID_STATUS_INFO: u16 = 0x0071
+/// BuiltinEndpointQos_t of a participant: the built-in readers that are BEST_EFFORT (§ 8.4.13.3).
+pub const PID_BUILTIN_ENDPOINT_QOS: u16 = 0x0077
 
 /// Table 9.6: the two high bits of a parameter id.
 pub const PARAM_VENDOR_SPECIFIC: u16 = 0x8000
@@ -64,6 +72,10 @@ pub fn parameter_known(id: u16) -> bool {
         || id == PID_ENDPOINT_GUID
         || id == PID_KEY_HASH
         || id == PID_STATUS_INFO
+        || id == PID_LIVELINESS
+        || id == PID_DEADLINE
+        || id == PID_LIFESPAN
+        || id == PID_BUILTIN_ENDPOINT_QOS
 }
 
 /// One parameter: its id and the octets of its value (the padding up to the next parameter
