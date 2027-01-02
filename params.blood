@@ -33,6 +33,9 @@ pub const PID_BUILTIN_ENDPOINT_SET: u16 = 0x0058
 pub const PID_ENDPOINT_GUID: u16 = 0x005a
 pub const PID_KEY_HASH: u16 = 0x0070
 pub const PID_STATUS_INFO: u16 = 0x0071
+/// XTypes 1.3 § 7.2.4.1: the SEDP parameter that names a type's identifiers (the value is
+/// an XCDR2 TypeInformation). The id is the one CycloneDDS speaks (0x75).
+pub const PID_TYPE_INFORMATION: u16 = 0x0075
 /// BuiltinEndpointQos_t of a participant: the built-in readers that are BEST_EFFORT (§ 8.4.13.3).
 pub const PID_BUILTIN_ENDPOINT_QOS: u16 = 0x0077
 
@@ -72,6 +75,7 @@ pub fn parameter_known(id: u16) -> bool {
         || id == PID_ENDPOINT_GUID
         || id == PID_KEY_HASH
         || id == PID_STATUS_INFO
+        || id == PID_TYPE_INFORMATION
         || id == PID_LIVELINESS
         || id == PID_DEADLINE
         || id == PID_LIFESPAN
