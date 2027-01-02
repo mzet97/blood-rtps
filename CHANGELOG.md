@@ -32,6 +32,13 @@ on this).
 - `PID_LIVELINESS` (0x001b), `PID_DEADLINE` (0x0023), `PID_LIFESPAN` (0x002b) and
   `PID_BUILTIN_ENDPOINT_QOS` (0x0077), known to `parameter_known`.
 
+### Fixed
+- `PID_STATUS_INFO` travelled with a one-octet value; the norm's StatusInfo_t is a `u32`
+  (§ 9.6.4.9), and a peer that reads it as one — CycloneDDS does — saw no flags at all: a
+  dispose or an unregister arrived as a plain write and was dropped as a write without a proper
+  payload. The value now carries the flags in the octet a little-endian parameter list reads
+  first, and three zero octets. Found by case L of the M4 matrix, in CycloneDDS's own trace.
+
 ### Changed
 - **Breaking:** `Action.Data` and `Action.DataFrag` carry `key_hash`, and `Action.Heartbeat`
   carries `liveliness`. A change that is not alive and has a key hash is sent as a key value (the
