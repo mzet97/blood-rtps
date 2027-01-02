@@ -716,8 +716,8 @@ fn decoded(data: [u8]) -> blood_rtps.Message fails { blood_rtps.Error } {
 /// The kind of change a DATA says in its inline QoS: alive unless STATUS_INFO states otherwise.
 fn inline_kind(inline_qos: Vec<blood_rtps.Parameter>) -> u8 {
     for q in inline_qos {
-        if q.id == blood_rtps.PID_STATUS_INFO && q.value.len() >= 1 {
-            return q.value[0]
+        if q.id == blood_rtps.PID_STATUS_INFO && q.value.len() >= 4 {
+            return q.value[3]
         }
     }
     blood_rtps.CHANGE_ALIVE
@@ -889,8 +889,8 @@ test "a withdrawal the writer keeps is a DATA with STATUS_INFO; an alive sample 
             assert (writer_sn.to_u64() ?? 0) == 1
             assert inline_qos.len() == 1 && inline_qos[0].id == blood_rtps.PID_STATUS_INFO
             let v = inline_qos[0].value
-            // The length is padded to four octets (§ 9.4.2.11); the flags come first.
-            assert v.len() == 4 && v[0] == blood_rtps.CHANGE_DISPOSE
+            // StatusInfo_t is four octets with the flags in the last one (§ 9.6.4.9).
+            assert v.len() == 4 && v[3] == blood_rtps.CHANGE_DISPOSE
         },
         _ => assert false,
     }
