@@ -1303,7 +1303,10 @@ fn change_qos(kind: u8, key_hash: Option<[u8; 16]>) -> Vec<Parameter> {
         .None => (),
     }
     if kind != CHANGE_ALIVE {
-        let v: Vec<u8> = [kind]
+        // StatusInfo_t is a u32 on the wire (§ 9.6.4.9): the flags in the octet a little-endian
+        // parameter list reads first, the others zero. One octet is what a peer cannot read —
+        // CycloneDDS, for one, then sees a dispose as a plain write.
+        let v: Vec<u8> = [kind, 0, 0, 0]
         out.push(Parameter { id: PID_STATUS_INFO, value: v })
     }
     out
