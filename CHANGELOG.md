@@ -4,7 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [SemVer](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2027-01-02
+
+Keys, source timestamps and the liveliness assertion, as transitions (`blood-dds` 0.3.0 builds
+on this).
+
+[0.4.0]: https://github.com/mzet97/blood-rtps/releases/tag/v0.4.0
 
 ### Added
 - Key hashes as transitions (RTPS 2.5 §§ 8.7.4, 8.7.10, 9.6.4.8): `ReliableWriter.write_keyed(payload,
